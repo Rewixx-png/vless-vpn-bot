@@ -1,36 +1,39 @@
 import asyncio
+import gc
 import json
-from typing import Dict, Any, cast
 import uuid
+from typing import Any, Dict, cast
 
 import redis.asyncio as redis
 
 from celery_app import app
+from config import config, make_bot
+from database.repo import StatsRepo, SubRepo, SystemRepo
+from settings import COLLECTOR_SETTINGS, SUBSCRIPTION_SETTINGS
 from tasks.base import (
     OptimizedTask,
+    logger,
     setup_log_rotation,
     setup_loop_exception_handler_async,
-    logger,
 )
-from utils.collector import SubscriptionCollector, FIXED_SOURCE_URLS
-from database.repo import SubRepo, SystemRepo, StatsRepo
-from utils.state import BotState
-from utils.smart_alerts import SmartAlerts
+from utils.collector import FIXED_SOURCE_URLS, SubscriptionCollector
+from utils.redis_lock import (
+    close_redis_client,
+    is_redis_lock_active,
+    release_redis_lock,
+)
 from utils.reporter import Reporter
-from config import config
-
-from aiogram import Bot
-from aiogram.client.session.aiohttp import AiohttpSession
+from utils.smart_alerts import SmartAlerts
+from utils.state import BotState
 
 
 COLLECTOR_LOCK_KEY = "lock:tasks:collector"
-COLLECTOR_LOCK_TTL_SEC = 3900
+COLLECTOR_LOCK_TTL_SEC = int(COLLECTOR_SETTINGS.get("lock_ttl_sec", 3900))
 STABILITY_LOCK_KEY = "lock:tasks:check_stability"
+PURGE_DEATH_COUNT = int(SUBSCRIPTION_SETTINGS.get("purge_death_count", 10))
 
 
 async def _get_active_collector_task_ids() -> tuple[bool, set[str]]:
-    loop = asyncio.get_running_loop()
-
     def _inspect() -> tuple[bool, set[str]]:
         try:
             inspector = app.control.inspect(timeout=1)
@@ -52,7 +55,7 @@ async def _get_active_collector_task_ids() -> tuple[bool, set[str]]:
                     ids.add(task_id)
         return True, ids
 
-    return await loop.run_in_executor(None, _inspect)
+    return await asyncio.to_thread(_inspect)
 
 
 async def _acquire_collector_lock(
@@ -102,49 +105,8 @@ async def _acquire_collector_lock(
     except Exception as e:
         logger.warning(f"_acquire_collector_lock error: {e}")
 
-    if client is not None:
-        try:
-            await client.close()
-        except Exception as e:
-            logger.warning(f"_acquire_collector_lock close error: {e}")
+    await close_redis_client(client)
     return None, None
-
-
-async def _release_collector_lock(client: redis.Redis | None, token: str | None) -> None:
-    if client is None or token is None:
-        return
-
-    try:
-        await cast(Any, client).eval(
-            "if redis.call('get', KEYS[1]) == ARGV[1] then "
-            "return redis.call('del', KEYS[1]) else return 0 end",
-            1,
-            COLLECTOR_LOCK_KEY,
-            token,
-        )
-    except Exception as e:
-        logger.warning(f"_release_collector_lock error: {e}")
-    finally:
-        try:
-            await client.close()
-        except Exception as e:
-            logger.warning(f"_release_collector_lock close error: {e}")
-
-
-async def _is_stability_running() -> bool:
-    client = None
-    try:
-        client = redis.from_url(config.REDIS_URL, decode_responses=True)
-        value = await client.get(STABILITY_LOCK_KEY)
-        return bool(value)
-    except Exception:
-        return False
-    finally:
-        if client is not None:
-            try:
-                await client.close()
-            except Exception:
-                pass
 
 
 @app.task(
@@ -159,10 +121,7 @@ async def run_collector_task() -> Dict[str, Any]:
 
     lock_client = None
     lock_token = None
-    bot_instance = Bot(
-        token=config.BOT_TOKEN.get_secret_value(),
-        session=AiohttpSession(),
-    )
+    bot_instance = make_bot()
     result: Dict[str, Any] = {}
     try:
         is_maint = await BotState.is_maintenance()
@@ -181,9 +140,9 @@ async def run_collector_task() -> Dict[str, Any]:
             )
             return {"status": "skipped", "reason": "admin_disabled"}
 
-        start_time = asyncio.get_event_loop().time()
-        result = {}
-        current_task_id = str(getattr(cast(Any, run_collector_task), "request", "") or "").strip()
+        start_time = asyncio.get_running_loop().time()
+        req = getattr(cast(Any, run_collector_task), "request", None)
+        current_task_id = str(getattr(req, "id", "") or "").strip()
 
         lock_client, lock_token = await _acquire_collector_lock(current_task_id=current_task_id)
         if lock_client is None:
@@ -193,12 +152,13 @@ async def run_collector_task() -> Dict[str, Any]:
             )
             return {"status": "skipped", "reason": "already_running"}
 
-        if await _is_stability_running():
+        if await is_redis_lock_active(STABILITY_LOCK_KEY):
             await Reporter.send_collector_log(
                 bot_instance,
                 "Collector skipped: stability full recheck is running",
             )
             return {"status": "skipped", "reason": "stability_running"}
+
         await Reporter.send_collector_log(
             bot_instance,
             "Collector run started",
@@ -213,7 +173,7 @@ async def run_collector_task() -> Dict[str, Any]:
 
         old_counts = await StatsRepo.get_regions_counts()
         result = await SubscriptionCollector.run_collection()
-        cleaned = await SubRepo.cleanup_dead_subs(max_deaths=10)
+        cleaned = await SubRepo.cleanup_dead_subs(max_deaths=PURGE_DEATH_COUNT)
         evicted = await SubRepo.enforce_limits()
         if evicted:
             logger.info(f"enforce_limits: evicted {evicted} over-cap configs")
@@ -242,7 +202,7 @@ async def run_collector_task() -> Dict[str, Any]:
         )
 
         await SmartAlerts.process_changes(old_counts, new_counts)
-        duration = asyncio.get_event_loop().time() - start_time
+        duration = asyncio.get_running_loop().time() - start_time
 
         try:
             await Reporter.send_new_configs(
@@ -316,15 +276,8 @@ async def run_collector_task() -> Dict[str, Any]:
         raise
     except Exception as e:
         if "SoftTimeLimitExceeded" in type(e).__name__:
-            logger.warning(
-                "Collector task hit SoftTimeLimitExceeded, completing gracefully."
-            )
+            logger.warning("Collector task hit SoftTimeLimitExceeded, completing gracefully.")
             try:
-                if bot_instance is None:
-                    bot_instance = Bot(
-                        token=config.BOT_TOKEN.get_secret_value(),
-                        session=AiohttpSession(),
-                    )
                 if result:
                     await Reporter.send_new_configs(
                         bot_instance,
@@ -354,10 +307,6 @@ async def run_collector_task() -> Dict[str, Any]:
             return {"status": "timeout_graceful"}
 
         try:
-            if bot_instance is None:
-                bot_instance = Bot(
-                    token=config.BOT_TOKEN.get_secret_value(), session=AiohttpSession()
-                )
             await Reporter.send_error(bot_instance, f"Collector failed: {str(e)}")
             await Reporter.send_collector_log(
                 bot_instance,
@@ -367,9 +316,9 @@ async def run_collector_task() -> Dict[str, Any]:
             pass
         raise
     finally:
-        if bot_instance is not None:
-            try:
-                await bot_instance.session.close()
-            except Exception:
-                pass
-        await _release_collector_lock(lock_client, lock_token)
+        try:
+            await bot_instance.session.close()
+        except Exception:
+            pass
+        await release_redis_lock(COLLECTOR_LOCK_KEY, lock_client, lock_token)
+        gc.collect()

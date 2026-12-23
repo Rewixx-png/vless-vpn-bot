@@ -16,6 +16,7 @@ from aiogram import Bot, Dispatcher, BaseMiddleware
 from cachetools import TTLCache
 
 from config import config, make_bot
+from settings import BOT_SETTINGS
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +67,7 @@ from utils.background import BackgroundTasks
 from utils.sub_server import SubscriptionServer
 from utils.video import VideoManager
 from utils.checker.api import CheckerAPI
+from utils.checker.geo_ip import GeoIP
 from utils.action_logging_middleware import ActionLoggingMiddleware
 from utils.reporter import Reporter
 
@@ -94,6 +96,11 @@ class TelegramLogHandler(logging.Handler):
         self.bot = bot
         self.admin_ids = list(admin_ids)
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._rate_limit_sec = float(BOT_SETTINGS.get("error_log_rate_limit_sec", 30))
+        self._recent_errors: TTLCache[str, float] = TTLCache(
+            maxsize=200,
+            ttl=max(1.0, self._rate_limit_sec),
+        )
 
     def emit(self, record: logging.LogRecord) -> None:
         if record.name in ["aiohttp.server", "aiogram.dispatcher", "aiogram.event"]:
@@ -114,6 +121,11 @@ class TelegramLogHandler(logging.Handler):
         ):
             return
 
+        dedup_key = f"{record.name}:{msg_str[:160]}"
+        if dedup_key in self._recent_errors:
+            return
+        self._recent_errors[dedup_key] = time.monotonic()
+
         try:
             msg = self.format(record)
             if len(msg) > 3500:
@@ -131,7 +143,7 @@ class TelegramLogHandler(logging.Handler):
                             f"❗️ <b>Ошибка:</b>\n<pre>{safe_msg}</pre>",
                             parse_mode="HTML",
                         ),
-                        self._loop
+                        self._loop,
                     )
                 except Exception:
                     pass
@@ -167,9 +179,7 @@ async def check_services() -> dict:
         results["db_error"] = str(e)
 
     try:
-        test_result = await CheckerAPI.check("vless://test@localhost:443?security=none")
-        err_msg = str(test_result[5])
-        results["checker"] = "Offline" not in err_msg and "SYS_ERR" not in err_msg
+        results["checker"] = await CheckerAPI.health_check()
     except Exception:
         results["checker"] = False
 
@@ -264,7 +274,10 @@ def _status_emoji(x: bool) -> str:
 class ThrottlingMiddleware(BaseMiddleware):
     def __init__(self, rate_limit: float = 0.5):
         self.rate_limit = rate_limit
-        self.cache: TTLCache[Any, Any] = TTLCache(maxsize=10000, ttl=rate_limit)
+        self.cache: TTLCache[Any, Any] = TTLCache(
+            maxsize=int(BOT_SETTINGS.get("throttle_cache_maxsize", 5000)),
+            ttl=rate_limit,
+        )
 
     async def __call__(self, handler, event, data):
         user = data.get("event_from_user")
@@ -293,8 +306,12 @@ async def main():
 
     bot = make_bot()
     dp = Dispatcher()
-    dp.message.middleware(ThrottlingMiddleware(rate_limit=0.5))
-    dp.callback_query.middleware(ThrottlingMiddleware(rate_limit=0.3))
+    dp.message.middleware(
+        ThrottlingMiddleware(rate_limit=float(BOT_SETTINGS.get("message_throttle_sec", 0.5)))
+    )
+    dp.callback_query.middleware(
+        ThrottlingMiddleware(rate_limit=float(BOT_SETTINGS.get("callback_throttle_sec", 0.3)))
+    )
     dp.update.middleware(ActionLoggingMiddleware(bot))
 
     crashed = await report_crash(bot)
@@ -383,6 +400,8 @@ async def main():
         except asyncio.CancelledError:
             pass
 
+        await CheckerAPI.close()
+        await GeoIP.close()
         await bot.session.close()
         await payment_client.close()
 
@@ -413,7 +432,8 @@ if __name__ == "__main__":
         signal.signal(signal.SIGTERM, handle_sigterm)
 
     restart_count = 0
-    max_restarts = 10
+    max_restarts = int(BOT_SETTINGS.get("max_restarts", 10))
+    restart_delay = float(BOT_SETTINGS.get("restart_delay_sec", 5))
 
     while restart_count < max_restarts:
         try:
@@ -441,4 +461,4 @@ if __name__ == "__main__":
                 f"❌ Fatal error (restart {restart_count}/{max_restarts}): {e}",
                 exc_info=True,
             )
-            time.sleep(5)
+            time.sleep(restart_delay)

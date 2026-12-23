@@ -20,8 +20,7 @@ def trim_str(text: str, max_len: int, suffix: str = "...") -> str:
 
 class Reporter:
     MAX_MESSAGE_LEN = 3800
-
-
+    _topic_cache: dict[str, int] = {}
 
     @staticmethod
     def _trim(text: str, max_len: int = MAX_MESSAGE_LEN) -> str:
@@ -40,7 +39,7 @@ class Reporter:
     ) -> int:
         if not config.REPORT_CHAT_ID:
             return 0
-            
+
         try:
             topic = await bot.create_forum_topic(
                 chat_id=config.REPORT_CHAT_ID,
@@ -48,6 +47,7 @@ class Reporter:
             )
             thread_id = int(topic.message_thread_id)
             await SystemRepo.set_config(config_key, str(thread_id))
+            cls._topic_cache[config_key] = thread_id
             return thread_id
         except Exception as error:
             logger.warning(
@@ -64,10 +64,16 @@ class Reporter:
         topic_name: str,
         config_key: str,
     ) -> int:
+        cached_id = cls._topic_cache.get(config_key)
+        if cached_id and cached_id > 0:
+            return cached_id
+
         thread_id_raw = await SystemRepo.get_config(config_key)
         if thread_id_raw:
             try:
-                return int(thread_id_raw)
+                thread_id = int(thread_id_raw)
+                cls._topic_cache[config_key] = thread_id
+                return thread_id
             except ValueError:
                 await SystemRepo.delete_config(config_key)
 
@@ -110,6 +116,7 @@ class Reporter:
             except TelegramBadRequest as error:
                 err_text = str(error).lower()
                 if "thread" in err_text or "message thread not found" in err_text:
+                    cls._topic_cache.pop(config_key, None)
                     await SystemRepo.delete_config(config_key)
                     new_thread_id = await cls._create_topic(
                         bot=bot,

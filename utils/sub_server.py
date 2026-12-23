@@ -12,9 +12,11 @@ import aiohttp_cors
 from aiohttp import web
 from database.repo import SubRepo, UserRepo, SystemRepo, GroupRepo
 from config import config
+from settings import SUBSCRIPTION_SETTINGS
 from utils.parser import LinkParser
 from utils.clash import ClashGenerator
 from utils.singbox import SingBoxGenerator
+from utils.checker.singbox_executor import _parse_tuic
 from utils.protocols import (
     ACTIVE_SCHEMES,
     BOTH_PROTOCOL_FILTER_VALUE,
@@ -620,15 +622,17 @@ echo "logs: $DIR/worker.log"
         except Exception:
             parsed_limit = 0
 
+        max_user_limit = int(SUBSCRIPTION_SETTINGS.get("max_user_limit", 5000))
         if parsed_limit > 0:
-            return max(1, min(parsed_limit, 5000))
+            return max(1, min(parsed_limit, max_user_limit))
 
         return 0
 
     @classmethod
     async def _get_external_links(cls, allowed_schemes: set[str] | frozenset[str]) -> list[str]:
         now = time.time()
-        if now - cls._external_cache["ts"] < 300:
+        cache_ttl = int(SUBSCRIPTION_SETTINGS.get("external_cache_ttl", 300))
+        if now - cls._external_cache["ts"] < cache_ttl:
             return [
                 k
                 for k in cls._external_cache["links"]
@@ -651,10 +655,14 @@ echo "logs: $DIR/worker.log"
                     raw_text = await resp.text()
 
             text = cls._decode_subscription_text(raw_text)
-            links = cls._extract_links(text, allowed_schemes)
+            all_links = cls._extract_links(text, SUPPORTED_SCHEMES)
 
-            cls._external_cache = {"ts": now, "links": links}
-            return links
+            cls._external_cache = {"ts": now, "links": all_links}
+            return [
+                k
+                for k in all_links
+                if k.split("://", 1)[0].lower() in allowed_schemes
+            ]
         except Exception as e:
             logger.warning(f"External subscription fetch failed: {e}")
             return []
@@ -812,7 +820,9 @@ echo "logs: $DIR/worker.log"
                     if "security=tls" in base_link or "security=reality" in base_link:
                         if "fragment=" not in base_link:
                             base_link = LinkParser.update_param(
-                                base_link, "fragment", "10-30,10-30,tlshello"
+                                base_link,
+                                "fragment",
+                                str(SUBSCRIPTION_SETTINGS.get("fragment_value", "10-30,10-30,tlshello")),
                             )
 
                 scheme = base_link.split("://", 1)[0].lower() if "://" in base_link else ""
@@ -866,6 +876,11 @@ echo "logs: $DIR/worker.log"
                     scheme = k.split("://", 1)[0].lower() if "://" in k else ""
                     if scheme in ("hy2", "hysteria2"):
                         cfg = SingBoxGenerator.parse_hysteria2(k)
+                    elif scheme == "tuic":
+                        cfg = _parse_tuic(k)
+                        if cfg:
+                            name_part = k.rsplit("#", 1)[1] if "#" in k else ""
+                            cfg["name"] = urllib.parse.unquote(name_part) if name_part else f"TUIC-{cfg['server']}"
                     elif scheme == "trojan":
                         cfg = LinkParser.parse_trojan(k)
                     else:
@@ -916,7 +931,7 @@ echo "logs: $DIR/worker.log"
             headers = {
                 "Content-Type": content_type,
                 "Content-Disposition": f'attachment; filename="{filename}"',
-                "Profile-Update-Interval": "3600",
+                "Profile-Update-Interval": str(int(SUBSCRIPTION_SETTINGS.get("profile_update_interval", 3600))),
                 "Subscription-Userinfo": "upload=0; download=0; total=10737418240000000; expire=0",
                 "Cache-Control": "no-store",
                 "X-Subscription-Items": str(len(combined_links)),

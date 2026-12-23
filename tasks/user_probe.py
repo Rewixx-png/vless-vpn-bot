@@ -1,22 +1,26 @@
 import asyncio
-import uuid
-from typing import Any, Dict, cast
+from typing import Any, Dict
 
-import redis.asyncio as redis
 from aiogram.enums import ChatAction
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 
 from celery_app import app
-from config import config, make_bot
+from config import make_bot
 from database.repo import UserRepo
-from tasks.base import OptimizedTask, setup_loop_exception_handler_async, setup_log_rotation
+from settings import BOT_SETTINGS
+from tasks.base import (
+    OptimizedTask,
+    setup_log_rotation,
+    setup_loop_exception_handler_async,
+)
+from utils.redis_lock import acquire_redis_lock, release_redis_lock
 from utils.reporter import Reporter
 
 
 USER_PROBE_LOCK_KEY = "lock:tasks:user_probe"
-USER_PROBE_LOCK_TTL_SEC = 7200
-USER_PROBE_SLEEP_SEC = 0.05
-USER_PROBE_BUFFER_SIZE = 50
+USER_PROBE_LOCK_TTL_SEC = int(BOT_SETTINGS.get("user_probe_lock_ttl_sec", 7200))
+USER_PROBE_SLEEP_SEC = float(BOT_SETTINGS.get("user_probe_sleep_sec", 0.05))
+USER_PROBE_BUFFER_SIZE = int(BOT_SETTINGS.get("user_probe_buffer_size", 50))
 
 _BLOCKED_MARKERS = (
     "bot was blocked by the user",
@@ -24,51 +28,6 @@ _BLOCKED_MARKERS = (
     "chat not found",
     "user not found",
 )
-
-
-async def _acquire_probe_lock() -> tuple[redis.Redis | None, str | None]:
-    client = None
-    try:
-        client = redis.from_url(config.REDIS_URL, decode_responses=True)
-        token = uuid.uuid4().hex
-        acquired = await client.set(
-            USER_PROBE_LOCK_KEY,
-            token,
-            ex=USER_PROBE_LOCK_TTL_SEC,
-            nx=True,
-        )
-        if acquired:
-            return client, token
-    except Exception:
-        pass
-
-    if client is not None:
-        try:
-            await client.close()
-        except Exception:
-            pass
-    return None, None
-
-
-async def _release_probe_lock(client: redis.Redis | None, token: str | None) -> None:
-    if client is None or token is None:
-        return
-
-    try:
-        await cast(Any, client).eval(
-            "if redis.call('get', KEYS[1]) == ARGV[1] then "
-            "return redis.call('del', KEYS[1]) else return 0 end",
-            1,
-            USER_PROBE_LOCK_KEY,
-            token,
-        )
-    except Exception:
-        pass
-    finally:
-        try:
-            await client.close()
-        except Exception:
-            pass
 
 
 def _is_blocked_bad_request(error: TelegramBadRequest) -> bool:
@@ -108,7 +67,10 @@ async def probe_blocked_users_task() -> Dict[str, Any]:
         removed_count += await UserRepo.delete_users(to_delete)
 
     try:
-        lock_client, lock_token = await _acquire_probe_lock()
+        lock_client, lock_token = await acquire_redis_lock(
+            USER_PROBE_LOCK_KEY,
+            USER_PROBE_LOCK_TTL_SEC,
+        )
         if lock_client is None:
             await Reporter.send_system_log(
                 bot,
@@ -207,7 +169,7 @@ async def probe_blocked_users_task() -> Dict[str, Any]:
         await Reporter.send_error(bot, f"User probe failed: {error}")
         raise
     finally:
-        await _release_probe_lock(lock_client, lock_token)
+        await release_redis_lock(USER_PROBE_LOCK_KEY, lock_client, lock_token)
         try:
             await bot.session.close()
         except Exception:

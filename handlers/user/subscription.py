@@ -23,6 +23,7 @@ from keyboards.user import (
 from handlers.user.states import UserStates
 from handlers.user.start import edit_or_answer
 from config import config
+from settings import SUBSCRIPTION_SETTINGS
 from utils.qr import QRGenerator
 from utils.tg_proxy import TelegramProxyService
 
@@ -216,12 +217,13 @@ async def _render_tg_proxy(callback: CallbackQuery, state: FSMContext, offset: i
         return
 
     checked_at = int(data.get("checked_at", 0) or 0)
-    is_stale = checked_at <= 0 or (int(time.time()) - checked_at) > 3600
+    cache_max_age = int(SUBSCRIPTION_SETTINGS.get("tg_proxy_cache_max_age", 3600))
+    is_stale = checked_at <= 0 or (int(time.time()) - checked_at) > cache_max_age
     if is_stale:
         _ = _queue_tg_proxy_refresh()
 
     proxy_items = _extract_proxy_items(data)
-    page_size = 16
+    page_size = int(SUBSCRIPTION_SETTINGS.get("tg_proxy_page_size", 16))
     text = _build_tg_proxy_text(
         data,
         proxy_items=proxy_items,
@@ -307,7 +309,13 @@ async def show_main_qr(callback: CallbackQuery):
     if not isinstance(callback.message, Message):
         return
     user_id = callback.from_user.id
-    sub_url = await _build_subscription_url(user_id)
+    user = await UserRepo.get_user(user_id)
+    protocol_filter: str | None = (
+        str(getattr(user, "protocol_filter"))
+        if user and getattr(user, "protocol_filter") is not None
+        else None
+    )
+    sub_url = await _build_subscription_url(user_id, protocol_filter)
     qr_file = QRGenerator.generate(sub_url)
 
     _ = await callback.message.answer_photo(
@@ -515,11 +523,12 @@ async def process_custom_limit_input(message: Message, state: FSMContext):
         _ = await state.clear()
 
         user = await UserRepo.get_user(message.from_user.id)
+        use_fragment = bool(getattr(user, "use_fragment", False)) if user else False
         protocol_filter: str | None = str(getattr(user, "protocol_filter")) if user and getattr(user, "protocol_filter") is not None else None
         await edit_or_answer(
             message,
             f"✅ Лимит установлен: <b>{limit}</b>",
-            settings_main_kb(limit, True, protocol_filter),
+            settings_main_kb(limit, use_fragment, protocol_filter),
             state,
             media_url="video",
         )

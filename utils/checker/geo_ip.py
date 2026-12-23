@@ -8,14 +8,22 @@ import geoip2.database
 import redis.asyncio as redis
 from typing import Optional
 from config import config
+from settings import GEOIP_SETTINGS
+from utils.protocols import ACTIVE_PROTOCOL_PATTERN
+from utils.redis_lock import close_redis_client
 
 class GeoIP:
-    MMDB_URLS = [
-        "https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-Country.mmdb",
-        "https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-Country.mmdb",
-        "https://github.com/sapics/ip-location-db/raw/main/geolite2-country/geolite2-country.mmdb",
-    ]
-    DB_PATH = "utils/checker/mmdb/Country.mmdb"
+    MMDB_URLS = list(
+        GEOIP_SETTINGS.get(
+            "mmdb_urls",
+            [
+                "https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-Country.mmdb",
+                "https://github.com/sapics/ip-location-db/raw/main/geolite2-country/geolite2-country.mmdb",
+            ],
+        )
+    )
+    DB_PATH = str(GEOIP_SETTINGS.get("db_path", "utils/checker/mmdb/Country.mmdb"))
+    _UNK_CACHE_TTL = int(GEOIP_SETTINGS.get("unk_cache_ttl", 1800))
 
     _reader: Optional[geoip2.database.Reader] = None
     _redis: Optional[redis.Redis] = None
@@ -26,9 +34,20 @@ class GeoIP:
         loop_key = id(asyncio.get_running_loop())
         sem = cls._external_api_semaphores.get(loop_key)
         if sem is None:
-            sem = asyncio.Semaphore(5)
+            sem = asyncio.Semaphore(int(GEOIP_SETTINGS.get("external_api_concurrency", 5)))
             cls._external_api_semaphores[loop_key] = sem
         return sem
+
+    @classmethod
+    async def close(cls):
+        if cls._reader is not None:
+            try:
+                cls._reader.close()
+            except Exception:
+                pass
+            cls._reader = None
+        await close_redis_client(cls._redis)
+        cls._redis = None
 
     FLAGS = {
         'AD': '🇦🇩', 'AE': '🇦🇪', 'AF': '🇦🇫', 'AG': '🇦🇬', 'AI': '🇦🇮', 'AL': '🇦🇱', 'AM': '🇦🇲', 'AO': '🇦🇴',
@@ -192,8 +211,14 @@ class GeoIP:
             except: pass
 
         try:
+            old_reader = cls._reader
             cls._reader = geoip2.database.Reader(cls.DB_PATH)
-        except:
+            if old_reader is not None:
+                try:
+                    old_reader.close()
+                except Exception:
+                    pass
+        except Exception:
             cls._reader = None
 
     @classmethod
@@ -222,7 +247,13 @@ class GeoIP:
 
         if success:
             try:
+                old_reader = cls._reader
                 cls._reader = geoip2.database.Reader(cls.DB_PATH)
+                if old_reader is not None:
+                    try:
+                        old_reader.close()
+                    except Exception:
+                        pass
             except Exception:
                 pass
         return success
@@ -238,9 +269,9 @@ class GeoIP:
         if cls._reader is None:
             return []
 
-        addr_re = re.compile(r'vless://[^@]+@([^:@/?#\s]+):\d+', re.ASCII)
+        addr_re = re.compile(rf'{ACTIVE_PROTOCOL_PATTERN}://[^@]+@([^:@/?#\s]+):\d+', re.ASCII)
         updates: list[dict] = []
-        sem = asyncio.Semaphore(50)
+        sem = asyncio.Semaphore(int(GEOIP_SETTINGS.get("mmdb_resolve_concurrency", 30)))
 
         async def _resolve_one(key: str) -> dict | None:
             m = addr_re.search(key)
@@ -435,7 +466,7 @@ class GeoIP:
         if not ip:
             if redis_client:
                 try:
-                    await redis_client.setex(cache_key, 1800, "🌍 UNK")
+                    await redis_client.setex(cache_key, cls._UNK_CACHE_TTL, "🌍 UNK")
                 except Exception:
                     pass
             return "🌍 UNK"
@@ -454,7 +485,7 @@ class GeoIP:
                     region = cls.code_to_region(code)
                     if redis_client:
                         try:
-                            await redis_client.setex(cache_key, 86400, region)
+                            await redis_client.setex(cache_key, config.GEOIP_CACHE_TTL, region)
                         except Exception:
                             pass
                     return region
@@ -505,7 +536,7 @@ class GeoIP:
             try:
                 await redis_client.setex(
                     cache_key,
-                    86400 if region != "🌍 UNK" else 1800,
+                    config.GEOIP_CACHE_TTL if region != "🌍 UNK" else cls._UNK_CACHE_TTL,
                     region,
                 )
             except Exception:
@@ -543,7 +574,7 @@ class GeoIP:
                     pass
             return host, "🌍 UNK", "none"
 
-        sem = asyncio.Semaphore(10)
+        sem = asyncio.Semaphore(int(GEOIP_SETTINGS.get("batch_region_concurrency", 10)))
         async def bounded_process(h, r):
             async with sem:
                 return await process_host(h, r)

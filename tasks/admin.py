@@ -1,8 +1,10 @@
 import asyncio
+import gc
 import psutil
 from typing import Dict, Any, cast
 
 from celery_app import app
+from settings import RECHECK_SETTINGS, SUBSCRIPTION_SETTINGS
 from tasks.base import (
     OptimizedTask,
     setup_log_rotation,
@@ -116,6 +118,12 @@ async def run_admin_recheck_task(
             start_time = asyncio.get_event_loop().time()
             is_running = True
 
+            single_check_timeout = float(RECHECK_SETTINGS.get("single_check_timeout", 55.0))
+            min_speed_mbps = float(RECHECK_SETTINGS.get("min_speed_mbps", 10.0))
+            flush_interval = float(RECHECK_SETTINGS.get("flush_interval_sec", 3.0))
+            ui_update_interval = float(RECHECK_SETTINGS.get("ui_update_interval_sec", 10.0))
+            deactivate_deaths = int(SUBSCRIPTION_SETTINGS.get("deactivate_death_count", 3))
+
             async def run_single_check(vless_key: str):
                 try:
                     result = await asyncio.wait_for(
@@ -123,7 +131,7 @@ async def run_admin_recheck_task(
                             vless_key,
                             strict_speed=False,
                         ),
-                        timeout=55.0,
+                        timeout=single_check_timeout,
                     )
                     return result, None
                 except asyncio.TimeoutError:
@@ -156,7 +164,7 @@ async def run_admin_recheck_task(
             async def db_flusher():
                 while is_running:
                     try:
-                        await asyncio.sleep(2.0)
+                        await asyncio.sleep(flush_interval)
                         if not is_running:
                             break
                         await flush_buffers()
@@ -170,7 +178,7 @@ async def run_admin_recheck_task(
             async def ui_loop():
                 while is_running:
                     try:
-                        await asyncio.sleep(10.0)
+                        await asyncio.sleep(ui_update_interval)
                         if not is_running:
                             break
 
@@ -267,9 +275,9 @@ async def run_admin_recheck_task(
                     is_standard_err = _is_standard_error(err)
                     measured_speed = float(speed_mbps or 0.0)
 
-                    if is_alive and measured_speed < 10.0:
+                    if is_alive and measured_speed < min_speed_mbps:
                         is_alive = False
-                        err = f"Factor 6: Speed < 10 Mbps ({measured_speed:.2f})"
+                        err = f"Factor 6: Speed < {min_speed_mbps:.0f} Mbps ({measured_speed:.2f})"
                         err_str = str(err)
                         is_standard_err = True
 
@@ -333,7 +341,7 @@ async def run_admin_recheck_task(
                         next_death_count = int(sub.get("death_count", 0) or 0) + 1
                         sub["death_count"] = next_death_count
 
-                        if sub["is_active"] and next_death_count >= 3:
+                        if sub["is_active"] and next_death_count >= deactivate_deaths:
                             stats["died"] += 1
 
                         status_upd = {
@@ -354,7 +362,7 @@ async def run_admin_recheck_task(
                             if status_value == "alive":
                                 sub["is_active"] = True
                             elif status_value == "dead":
-                                sub["is_active"] = bool(sub.get("death_count", 0) < 3)
+                                sub["is_active"] = bool(sub.get("death_count", 0) < deactivate_deaths)
                         if region_upd:
                             region_buffer.append(region_upd)
                         if key_upd:
@@ -389,14 +397,20 @@ async def run_admin_recheck_task(
 
             processor = None
             try:
-                recheck_max_workers = min(config.MAX_WORKERS, 30)
-                recheck_min_workers = min(config.MIN_WORKERS, recheck_max_workers)
+                recheck_max_workers = min(
+                    config.MAX_WORKERS,
+                    int(RECHECK_SETTINGS.get("max_workers", 16)),
+                )
+                recheck_min_workers = min(
+                    int(RECHECK_SETTINGS.get("min_workers", config.MIN_WORKERS)),
+                    recheck_max_workers,
+                )
                 processor = CpuAdaptiveProcessor(
-                    initial_workers=recheck_max_workers,
+                    initial_workers=recheck_min_workers,
                     min_workers=recheck_min_workers,
                     max_workers=recheck_max_workers,
-                    target_cpu=75.0,
-                    target_ram=80.0,
+                    target_cpu=float(RECHECK_SETTINGS.get("target_cpu", 65.0)),
+                    target_ram=float(RECHECK_SETTINGS.get("target_ram", 75.0)),
                 )
 
                 await processor.process(
@@ -442,7 +456,9 @@ async def run_admin_recheck_task(
                     current_subs = [s for s in current_subs if s["id"] in survived_ids]
                 await asyncio.sleep(2)
 
-        await SubRepo.cleanup_dead_subs(max_deaths=10)
+        await SubRepo.cleanup_dead_subs(
+            max_deaths=int(SUBSCRIPTION_SETTINGS.get("purge_death_count", 10))
+        )
         checked_after = await SubRepo.get_subs_by_ids(checked_ids)
         global_active = sum(1 for s in checked_after if bool(getattr(s, "is_active")))
         global_died = total_died
@@ -530,5 +546,6 @@ async def run_admin_recheck_task(
             await bot.session.close()
         except Exception:
             pass
+        gc.collect()
 
     return {"status": "done"}

@@ -1,17 +1,31 @@
-import json
 import asyncio
+import json
+import logging
 import os
 import random
+import re
 import socket
-import logging
+import time
 import uuid
+
+from settings import CHECKER_SETTINGS
 from utils.parser import LinkParser
 
 logger = logging.getLogger("XrayCore")
 
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+_ZOMBIE_CONFIG_RE = re.compile(r"/tmp/xray_[0-9a-f]+\.json", re.IGNORECASE)
+
+
 class XrayExecutor:
-    XRAY_BIN = "/usr/local/bin/xray"
-    _VALID_NETWORKS = frozenset({"tcp", "ws", "grpc", "h2", "httpupgrade", "splithttp", "xhttp", "kcp", "mkcp", "quic"})
+    XRAY_BIN = str(CHECKER_SETTINGS.get("xray_bin", "/usr/local/bin/xray"))
+    BIND_TIMEOUT_SEC = float(CHECKER_SETTINGS.get("xray_bind_timeout", 3.0))
+    _VALID_NETWORKS = frozenset(
+        {"tcp", "ws", "grpc", "h2", "httpupgrade", "splithttp", "xhttp", "kcp", "mkcp", "quic"}
+    )
 
     @staticmethod
     def _acquire_free_port() -> int:
@@ -53,7 +67,7 @@ class XrayExecutor:
         else:
             return None
 
-        server = {
+        server: dict = {
             "address": host,
             "port": port,
         }
@@ -71,44 +85,50 @@ class XrayExecutor:
     @staticmethod
     def _generate_config(parsed: dict, local_port: int, upstream_proxy: dict | None = None) -> dict:
         if parsed.get("_protocol") == "trojan":
-            outbound = {
+            outbound: dict = {
                 "protocol": "trojan",
                 "settings": {
-                    "servers": [{
-                        "address": parsed['server'],
-                        "port": parsed['port'],
-                        "password": parsed['password']
-                    }]
+                    "servers": [
+                        {
+                            "address": parsed["server"],
+                            "port": parsed["port"],
+                            "password": parsed["password"],
+                        }
+                    ]
                 },
                 "streamSettings": {
-                    "network": parsed.get('type', 'tcp'),
-                    "security": parsed.get('security', 'tls')
+                    "network": parsed.get("type", "tcp"),
+                    "security": parsed.get("security", "tls"),
                 },
-                "tag": "trojan-main"
+                "tag": "trojan-main",
             }
         else:
-            encryption = parsed.get('encryption', 'none')
-            if encryption == 'auto':
-                encryption = 'none'
-            
-            flow = parsed.get('flow', '')
-            if parsed['security'] == 'reality' and not flow and parsed['type'] == 'tcp':
-                 flow = 'xtls-rprx-vision'
+            encryption = parsed.get("encryption", "none")
+            if encryption == "auto":
+                encryption = "none"
+
+            flow = parsed.get("flow", "")
+            if parsed["security"] == "reality" and not flow and parsed["type"] == "tcp":
+                flow = "xtls-rprx-vision"
 
             outbound = {
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": parsed['server'],
-                        "port": parsed['port'],
-                        "users": [{"id": parsed['uuid'], "encryption": encryption, "flow": flow}]
-                    }]
+                    "vnext": [
+                        {
+                            "address": parsed["server"],
+                            "port": parsed["port"],
+                            "users": [
+                                {"id": parsed["uuid"], "encryption": encryption, "flow": flow}
+                            ],
+                        }
+                    ]
                 },
                 "streamSettings": {
-                    "network": parsed['type'],
-                    "security": parsed['security']
+                    "network": parsed["type"],
+                    "security": parsed["security"],
                 },
-                "tag": "vless-main"
+                "tag": "vless-main",
             }
         stream = outbound["streamSettings"]
 
@@ -121,62 +141,73 @@ class XrayExecutor:
             }
             outbounds.append(upstream_outbound)
 
-        if parsed['security'] in['tls', 'reality']:
-            fp = parsed.get('fp', '')
-            if not fp or fp == 'random':
-                fp = random.choice(['chrome', 'firefox', 'edge'])
-                
-            tls_settings = {
-                "serverName": parsed.get('sni') or parsed.get('host') or parsed['server'],
+        if parsed["security"] in ["tls", "reality"]:
+            fp = parsed.get("fp", "")
+            if not fp or fp == "random":
+                fp = random.choice(["chrome", "firefox", "edge"])
+
+            tls_settings: dict = {
+                "serverName": parsed.get("sni") or parsed.get("host") or parsed["server"],
                 "fingerprint": fp,
             }
-            if parsed['security'] == 'reality':
-                tls_settings['show'] = False
-                tls_settings['publicKey'] = parsed.get('pbk', '')
-                tls_settings['shortId'] = parsed.get('sid', '')
-                tls_settings['spiderX'] = parsed.get('spx', '/')
-                stream['realitySettings'] = tls_settings
+            if parsed["security"] == "reality":
+                tls_settings["show"] = False
+                tls_settings["publicKey"] = parsed.get("pbk", "")
+                tls_settings["shortId"] = parsed.get("sid", "")
+                tls_settings["spiderX"] = parsed.get("spx", "/")
+                stream["realitySettings"] = tls_settings
             else:
-                stream['tlsSettings'] = tls_settings
+                stream["tlsSettings"] = tls_settings
 
-        if parsed['type'] == 'ws':
-            stream['wsSettings'] = {
-                "path": parsed.get('path', '/'),
-                "headers": {"Host": parsed.get('host') or parsed.get('sni', '')}
+        if parsed["type"] == "ws":
+            stream["wsSettings"] = {
+                "path": parsed.get("path", "/"),
+                "headers": {"Host": parsed.get("host") or parsed.get("sni", "")},
             }
-        elif parsed['type'] == 'grpc':
-            stream['grpcSettings'] = {
-                "serviceName": parsed.get('serviceName', ''),
-                "multiMode": (parsed.get('mode') == 'multi')
+        elif parsed["type"] == "grpc":
+            stream["grpcSettings"] = {
+                "serviceName": parsed.get("serviceName", ""),
+                "multiMode": (parsed.get("mode") == "multi"),
             }
-        elif parsed['type'] == 'httpupgrade':
-            stream['httpupgradeSettings'] = {
-                "path": parsed.get('path', '/'),
-                "host": parsed.get('host') or parsed.get('sni') or parsed['server'],
+        elif parsed["type"] == "httpupgrade":
+            stream["httpupgradeSettings"] = {
+                "path": parsed.get("path", "/"),
+                "host": parsed.get("host") or parsed.get("sni") or parsed["server"],
             }
-        elif parsed['type'] == 'splithttp':
-            stream['splithttpSettings'] = {
-                "path": parsed.get('path', '/'),
-                "host": parsed.get('host') or parsed.get('sni') or parsed['server'],
+        elif parsed["type"] == "splithttp":
+            stream["splithttpSettings"] = {
+                "path": parsed.get("path", "/"),
+                "host": parsed.get("host") or parsed.get("sni") or parsed["server"],
             }
-        elif parsed['type'] == 'xhttp':
-            stream['network'] = 'splithttp'
-            stream['splithttpSettings'] = {
-                "path": parsed.get('path', '/'),
-                "host": parsed.get('host') or parsed.get('sni') or parsed['server'],
-                "mode": parsed.get('mode', 'auto') or 'auto',
+        elif parsed["type"] == "xhttp":
+            stream["network"] = "splithttp"
+            stream["splithttpSettings"] = {
+                "path": parsed.get("path", "/"),
+                "host": parsed.get("host") or parsed.get("sni") or parsed["server"],
+                "mode": parsed.get("mode", "auto") or "auto",
             }
 
         return {
             "log": {"loglevel": "none"},
-            "inbounds":[{
-                "port": local_port,
-                "protocol": "socks",
-                "settings": {"auth": "noauth", "udp": True},
-                "sniffing": {"enabled": True, "destOverride": ["http", "tls"]}
-            }],
-            "outbounds": outbounds
+            "inbounds": [
+                {
+                    "port": local_port,
+                    "protocol": "socks",
+                    "settings": {"auth": "noauth", "udp": True},
+                    "sniffing": {"enabled": True, "destOverride": ["http", "tls"]},
+                }
+            ],
+            "outbounds": outbounds,
         }
+
+    @staticmethod
+    def _build_subprocess_env() -> dict[str, str]:
+        env = os.environ.copy()
+        env["GOMAXPROCS"] = str(CHECKER_SETTINGS.get("xray_gomaxprocs", "1"))
+        env["GOMEMLIMIT"] = str(CHECKER_SETTINGS.get("xray_gomemlimit", "48MiB"))
+        env["GOGC"] = str(CHECKER_SETTINGS.get("xray_gogc", "50"))
+        env["V2RAY_RAY_BUFFER_SIZE"] = "1"
+        return env
 
     @classmethod
     async def start_xray(
@@ -194,34 +225,37 @@ class XrayExecutor:
             if not parsed:
                 return None, 0, "CONFIG_ERR: Invalid Link Format"
 
-            import re
-            uuid_pattern = r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-            if not re.match(uuid_pattern, parsed.get('uuid', ''), re.IGNORECASE):
+            if not _UUID_RE.match(parsed.get("uuid", "")):
                 return None, 0, "CONFIG_ERR: Invalid UUID Format"
 
-        network = str(parsed.get('type', 'tcp') or 'tcp').strip().lower()
+        network = str(parsed.get("type", "tcp") or "tcp").strip().lower()
         if network not in cls._VALID_NETWORKS:
             return None, 0, f"CONFIG_ERR: Unknown transport: {network}"
 
-        flow = str(parsed.get('flow', '') or '').strip().lower()
-        if scheme != "trojan" and flow and network != 'tcp':
+        flow = str(parsed.get("flow", "") or "").strip().lower()
+        if scheme != "trojan" and flow and network != "tcp":
             return None, 0, f"CONFIG_ERR: flow={flow[:30]} requires TCP transport"
 
-        encryption = str(parsed.get('encryption', 'none') or 'none').strip().lower()
-        if scheme != "trojan" and encryption not in ('none', 'zero', ''):
+        encryption = str(parsed.get("encryption", "none") or "none").strip().lower()
+        if scheme != "trojan" and encryption not in ("none", "zero", ""):
             return None, 0, f"CONFIG_ERR: Invalid encryption: {encryption[:40]}"
 
-        security_raw = parsed.get('security')
-        if isinstance(security_raw, bool) or str(security_raw or '').strip().lower() in ('false', 'true', '0', '1'):
-            security = 'none'
+        security_raw = parsed.get("security")
+        if isinstance(security_raw, bool) or str(security_raw or "").strip().lower() in (
+            "false",
+            "true",
+            "0",
+            "1",
+        ):
+            security = "none"
         else:
-            security = str(security_raw or 'none').strip().lower()
-        if security not in ('none', 'tls', 'reality', ''):
+            security = str(security_raw or "none").strip().lower()
+        if security not in ("none", "tls", "reality", ""):
             return None, 0, f"CONFIG_ERR: Invalid security: {security[:40]}"
-        parsed = {**parsed, 'security': security}
+        parsed = {**parsed, "security": security}
 
-        if security == 'reality':
-            pbk = str(parsed.get('pbk', '') or '').strip()
+        if security == "reality":
+            pbk = str(parsed.get("pbk", "") or "").strip()
             if len(pbk) < 40:
                 return None, 0, "CONFIG_ERR: Reality invalid pbk"
 
@@ -229,58 +263,61 @@ class XrayExecutor:
             local_port = cls._acquire_free_port()
         except OSError:
             local_port = random.randint(20000, 60000)
+
         unique_id = uuid.uuid4().hex
         config_path = f"/tmp/xray_{unique_id}.json"
 
         try:
             xray_conf = cls._generate_config(parsed, local_port, upstream_proxy=upstream_proxy)
-            with open(config_path, 'w') as f:
+            with open(config_path, "w", encoding="utf-8") as f:
                 json.dump(xray_conf, f)
 
-            env = os.environ.copy()
-            env["GOMAXPROCS"] = "1"
-            env["V2RAY_RAY_BUFFER_SIZE"] = "1"
-            
             process = await asyncio.create_subprocess_exec(
-                cls.XRAY_BIN, "-c", config_path,
-                stdout=asyncio.subprocess.PIPE,
+                cls.XRAY_BIN,
+                "-c",
+                config_path,
+                stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
-                env=env
+                env=cls._build_subprocess_env(),
             )
-            
-            try:
-                await asyncio.wait_for(process.wait(), timeout=0.5)
-                stdout_data, stderr_data = await process.communicate()
-                xray_stdout_and_stderr = (stdout_data or b"") + (stderr_data or b"")
-                error_lines = [
-                    l for l in xray_stdout_and_stderr.decode(errors='ignore').splitlines()
-                    if l.strip()
-                    and "Xray, Penetrates Everything" not in l
-                    and "A unified platform" not in l
-                    and "[Info]" not in l
-                ]
-                err_text = " | ".join(error_lines).strip() or "No output"
-                logger.warning(f"Xray crashed early: {err_text[:300]}")
-                cls._cleanup_file(config_path)
-                return None, 0, f"CONFIG_ERR: Xray Crashed on Start: {err_text[:80]}"
-            except asyncio.TimeoutError:
-                pass
 
             port_open = False
-            start_wait = asyncio.get_event_loop().time()
-            while asyncio.get_event_loop().time() - start_wait < 3.0:
+            deadline = time.monotonic() + cls.BIND_TIMEOUT_SEC
+            while time.monotonic() < deadline:
                 if process.returncode is not None:
-                    await cls.cleanup(process, config_path)
-                    return None, 0, "CONFIG_ERR: Xray Crashed during bind"
+                    stderr_data = b""
+                    try:
+                        _, stderr_data = await asyncio.wait_for(process.communicate(), timeout=0.5)
+                    except Exception:
+                        pass
+                    error_lines = [
+                        line
+                        for line in (stderr_data or b"").decode(errors="ignore").splitlines()
+                        if line.strip()
+                        and "Xray, Penetrates Everything" not in line
+                        and "A unified platform" not in line
+                        and "[Info]" not in line
+                    ]
+                    err_text = " | ".join(error_lines).strip() or "No output"
+                    logger.warning(f"Xray crashed early: {err_text[:300]}")
+                    cls._cleanup_file(config_path)
+                    return None, 0, f"CONFIG_ERR: Xray Crashed on Start: {err_text[:80]}"
+
                 try:
-                    _, writer = await asyncio.open_connection('127.0.0.1', local_port)
+                    _, writer = await asyncio.wait_for(
+                        asyncio.open_connection("127.0.0.1", local_port),
+                        timeout=0.2,
+                    )
                     writer.close()
-                    await writer.wait_closed()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
                     port_open = True
                     break
                 except Exception:
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(0.04)
 
             if not port_open:
                 await cls.cleanup(process, config_path)
@@ -298,16 +335,13 @@ class XrayExecutor:
                 os.remove(config_path)
             except Exception:
                 pass
-    
+
     @staticmethod
     def cleanup_zombies(max_age_sec: int = 300):
         try:
-            import re
-            import time
             import psutil
 
             now = time.time()
-            pattern = re.compile(r"/tmp/xray_[0-9a-f]+\.json", re.IGNORECASE)
 
             for proc in psutil.process_iter(["name", "cmdline", "create_time"]):
                 try:
@@ -321,7 +355,7 @@ class XrayExecutor:
                     if "xray" not in proc_name and "/xray" not in cmdline_str:
                         continue
 
-                    match = pattern.search(cmdline_str)
+                    match = _ZOMBIE_CONFIG_RE.search(cmdline_str)
                     if not match:
                         continue
 
@@ -350,7 +384,7 @@ class XrayExecutor:
                     continue
         except Exception:
             pass
-    
+
     @classmethod
     async def cleanup(cls, process, config_path):
         if process:
@@ -364,5 +398,5 @@ class XrayExecutor:
                         await process.wait()
             except Exception:
                 pass
-        
+
         cls._cleanup_file(config_path)

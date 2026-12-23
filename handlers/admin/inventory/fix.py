@@ -5,6 +5,7 @@ from aiogram.types import CallbackQuery, Message
 from aiogram.fsm.context import FSMContext
 
 from database.repo import SubRepo
+from settings import DATABASE_SETTINGS
 from utils.checker import VlessChecker
 from keyboards.admin import back_to_admin, recheck_menu_kb
 from handlers.admin.utils import safe_edit_message
@@ -97,7 +98,7 @@ async def fix_regions_logic(callback: CallbackQuery, state: FSMContext):
                          fixed_count += 1
 
     if updates:
-        chunk_size = 500
+        chunk_size = int(DATABASE_SETTINGS.get("batch_chunk_size", 250))
         for i in range(0, len(updates), chunk_size):
             chunk = updates[i:i + chunk_size]
             await SubRepo.batch_update_regions(chunk)

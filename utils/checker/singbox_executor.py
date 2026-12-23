@@ -8,20 +8,25 @@ import tempfile
 import time
 import urllib.parse
 
+from settings import CHECKER_SETTINGS
+
 logger = logging.getLogger("SingBoxExecutor")
 
-SINGBOX_BIN = "/usr/local/bin/sing-box"
-SINGBOX_STARTUP_TIMEOUT = 4.0
-SINGBOX_MAX_PARALLEL = 12
+SINGBOX_BIN = str(CHECKER_SETTINGS.get("singbox_bin", "/usr/local/bin/sing-box"))
+SINGBOX_STARTUP_TIMEOUT = float(CHECKER_SETTINGS.get("singbox_startup_timeout", 4.0))
+SINGBOX_MAX_PARALLEL = max(1, int(CHECKER_SETTINGS.get("singbox_max_parallel", 8)))
 
-_semaphore: asyncio.Semaphore | None = None
+_ZOMBIE_SB_RE = re.compile(r"/tmp/sb_[^\s]+\.json", re.IGNORECASE)
+_semaphores: dict[int, asyncio.Semaphore] = {}
 
 
 def _get_semaphore() -> asyncio.Semaphore:
-    global _semaphore
-    if _semaphore is None:
-        _semaphore = asyncio.Semaphore(SINGBOX_MAX_PARALLEL)
-    return _semaphore
+    loop_key = id(asyncio.get_running_loop())
+    sem = _semaphores.get(loop_key)
+    if sem is None:
+        sem = asyncio.Semaphore(SINGBOX_MAX_PARALLEL)
+        _semaphores[loop_key] = sem
+    return sem
 
 
 def _free_port() -> int:
@@ -41,7 +46,7 @@ def _free_port() -> int:
 
 def _parse_hy2(link: str) -> dict | None:
     try:
-        scheme, rest = link.split("://", 1)
+        _, rest = link.split("://", 1)
         if "#" in rest:
             rest, _ = rest.rsplit("#", 1)
 
@@ -60,7 +65,7 @@ def _parse_hy2(link: str) -> dict | None:
         if hostport.startswith("["):
             bracket_end = hostport.index("]")
             host = hostport[1:bracket_end]
-            port_str = hostport[bracket_end + 2:] if bracket_end + 2 < len(hostport) else "443"
+            port_str = hostport[bracket_end + 2 :] if bracket_end + 2 < len(hostport) else "443"
         elif ":" in hostport:
             host, port_str = hostport.rsplit(":", 1)
         else:
@@ -81,7 +86,7 @@ def _parse_hy2(link: str) -> dict | None:
 
 def _parse_tuic(link: str) -> dict | None:
     try:
-        scheme, rest = link.split("://", 1)
+        _, rest = link.split("://", 1)
         if "#" in rest:
             rest, _ = rest.rsplit("#", 1)
 
@@ -99,7 +104,7 @@ def _parse_tuic(link: str) -> dict | None:
         if hostport.startswith("["):
             bracket_end = hostport.index("]")
             host = hostport[1:bracket_end]
-            port_str = hostport[bracket_end + 2:] if bracket_end + 2 < len(hostport) else "443"
+            port_str = hostport[bracket_end + 2 :] if bracket_end + 2 < len(hostport) else "443"
         elif ":" in hostport:
             host, port_str = hostport.rsplit(":", 1)
         else:
@@ -166,12 +171,14 @@ def _build_singbox_config(parsed: dict, socks_port: int) -> dict:
 
     return {
         "log": {"level": "error"},
-        "inbounds": [{
-            "type": "socks",
-            "tag": "socks-in",
-            "listen": "127.0.0.1",
-            "listen_port": socks_port,
-        }],
+        "inbounds": [
+            {
+                "type": "socks",
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "listen_port": socks_port,
+            }
+        ],
         "outbounds": [
             outbound,
             {"type": "direct", "tag": "direct"},
@@ -179,12 +186,26 @@ def _build_singbox_config(parsed: dict, socks_port: int) -> dict:
     }
 
 
-async def _wait_port_open(port: int, timeout: float) -> bool:
+def _build_subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["GOMAXPROCS"] = str(CHECKER_SETTINGS.get("xray_gomaxprocs", "1"))
+    env["GOMEMLIMIT"] = str(CHECKER_SETTINGS.get("xray_gomemlimit", "48MiB"))
+    env["GOGC"] = str(CHECKER_SETTINGS.get("xray_gogc", "50"))
+    return env
+
+
+async def _wait_port_open(
+    port: int,
+    timeout: float,
+    process: asyncio.subprocess.Process | None = None,
+) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if process is not None and process.returncode is not None:
+            return False
         try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection("127.0.0.1", port), timeout=0.3
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection("127.0.0.1", port), timeout=0.25
             )
             writer.close()
             try:
@@ -193,7 +214,7 @@ async def _wait_port_open(port: int, timeout: float) -> bool:
                 pass
             return True
         except Exception:
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.08)
     return False
 
 
@@ -202,18 +223,18 @@ async def start_singbox(link: str) -> tuple[asyncio.subprocess.Process | None, i
     if scheme == "tuic":
         parsed = _parse_tuic(link)
         if not parsed:
-            return None, 0, "SYS_ERR: Failed to parse tuic link"
+            return None, 0, "CONFIG_ERR: Failed to parse tuic link"
     else:
         parsed = _parse_hy2(link)
         if not parsed:
-            return None, 0, "SYS_ERR: Failed to parse hy2 link"
+            return None, 0, "CONFIG_ERR: Failed to parse hy2 link"
 
     socks_port = _free_port()
     cfg = _build_singbox_config(parsed, socks_port)
 
     fd, cfg_path = tempfile.mkstemp(prefix="sb_", suffix=".json", dir="/tmp")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(cfg, f)
     except Exception as e:
         try:
@@ -224,9 +245,14 @@ async def start_singbox(link: str) -> tuple[asyncio.subprocess.Process | None, i
 
     try:
         process = await asyncio.create_subprocess_exec(
-            SINGBOX_BIN, "run", "-c", cfg_path,
+            SINGBOX_BIN,
+            "run",
+            "-c",
+            cfg_path,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+            env=_build_subprocess_env(),
         )
     except Exception as e:
         try:
@@ -235,29 +261,65 @@ async def start_singbox(link: str) -> tuple[asyncio.subprocess.Process | None, i
             pass
         return None, 0, f"SYS_ERR: sing-box launch failed: {e}"
 
-    ready = await _wait_port_open(socks_port, SINGBOX_STARTUP_TIMEOUT)
+    ready = await _wait_port_open(socks_port, SINGBOX_STARTUP_TIMEOUT, process=process)
     if not ready:
-        try:
-            process.kill()
-        except Exception:
-            pass
-        try:
-            os.unlink(cfg_path)
-        except Exception:
-            pass
+        await cleanup_singbox(process, cfg_path)
         return None, 0, "SYS_ERR: sing-box port not ready"
 
     return process, socks_port, cfg_path
 
 
+def cleanup_singbox_zombies(max_age_sec: int = 300) -> None:
+    try:
+        import psutil
+
+        now = time.time()
+        for proc in psutil.process_iter(["name", "cmdline", "create_time"]):
+            try:
+                cmdline = proc.info.get("cmdline") or []
+                if not cmdline:
+                    continue
+                cmdline_str = " ".join(cmdline)
+                proc_name = (proc.info.get("name") or "").lower()
+                if "sing-box" not in proc_name and "sing-box" not in cmdline_str:
+                    continue
+                match = _ZOMBIE_SB_RE.search(cmdline_str)
+                if not match:
+                    continue
+                cfg_path = match.group(0)
+                proc_age = now - float(proc.info.get("create_time") or now)
+                cfg_age = proc_age
+                if os.path.exists(cfg_path):
+                    try:
+                        cfg_age = now - os.path.getmtime(cfg_path)
+                    except Exception:
+                        cfg_age = proc_age
+                if proc_age < max_age_sec and cfg_age < max_age_sec:
+                    continue
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.8)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+
 async def cleanup_singbox(process: asyncio.subprocess.Process | None, cfg_path: str | None):
     if process is not None:
         try:
-            process.kill()
-        except Exception:
-            pass
-        try:
-            await asyncio.wait_for(process.wait(), timeout=2.0)
+            if process.returncode is None:
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    process.kill()
+                    await asyncio.wait_for(process.wait(), timeout=1.0)
         except Exception:
             pass
     if cfg_path and os.path.exists(cfg_path):

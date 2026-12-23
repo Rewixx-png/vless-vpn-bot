@@ -1,6 +1,7 @@
-from pydantic_settings import BaseSettings
 from typing import List
-from pydantic import SecretStr
+from pydantic import SecretStr, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
 
 class Settings(BaseSettings):
     BOT_TOKEN: SecretStr
@@ -12,11 +13,10 @@ class Settings(BaseSettings):
     PUBLIC_IP: str = "127.0.0.1"
     WEB_PORT: int = 2082
 
-    CHECKER_PORT: int = 8082
-    CHECKER_URL: str = "http://127.0.0.1:8082"
+    CHECKER_PORT: int = 8081
+    CHECKER_URL: str = ""
 
     REPORT_CHAT_ID: int | None = None
-
     VIDEO_SOURCE_URL: str | None = None
 
     CHECKER_TIMEOUT: float = 25.0
@@ -27,13 +27,13 @@ class Settings(BaseSettings):
     MAX_CONFIGS_PER_REGION: int = 300
 
     MIN_SPEED_MBPS: float = 25.0
-    MEMORY_LIMIT_MB: int = 450
-    MAX_WORKERS: int = 80
-    MIN_WORKERS: int = 10
+    MEMORY_LIMIT_MB: int = 300
+    MAX_WORKERS: int = 24
+    MIN_WORKERS: int = 4
 
     MEMORY_CHECK_INTERVAL: int = 60
-    COLLECTOR_INTERVAL: int = 3600
-    STABILITY_CHECK_INTERVAL: int = 1800
+    COLLECTOR_INTERVAL: int = 1800
+    STABILITY_CHECK_INTERVAL: int = 3600
 
     RECHECK_TIMEOUT_PER_PASS: int = 480
 
@@ -41,7 +41,6 @@ class Settings(BaseSettings):
 
     CACHE_TTL: int = 300
     DNS_CACHE_TTL: int = 300
-
     GEOIP_CACHE_TTL: int = 86400
 
     public_domain: str | None = None
@@ -58,11 +57,11 @@ class Settings(BaseSettings):
     RU_CHECKER_URL_TEST: str = "http://cp.cloudflare.com/generate_204"
 
     STRICT_RKN_FILTER: bool = False
-    BLOCKED_SNIS: List[str] =[
-        "discord.com", "discord.gg", "rutracker.org", 
+    BLOCKED_SNIS: List[str] = [
+        "discord.com", "discord.gg", "rutracker.org",
         "googlevideo.com", "youtube.com", "ytimg.com",
         "instagram.com", "facebook.com", "twitter.com", "x.com",
-        "t.co", "linkedin.com", "netflix.com"
+        "t.co", "linkedin.com", "netflix.com",
     ]
 
     # Payment info (shown to users)
@@ -72,14 +71,23 @@ class Settings(BaseSettings):
     BACKUP_ZIP_PASSWORD: str = "changeme"
 
     # Support contacts
-    SUPPORT_USERNAME: str = "@RewiX_X"
-    FEEDBACK_BOT_USERNAME: str = "@RewFeedBackBot"
-
+    SUPPORT_USERNAME: str = "@support"
+    FEEDBACK_BOT_USERNAME: str = "@feedback"
 
     TELEGRAM_API_URL: str = "https://api.telegram.org"
-    class Config:
-        env_file = ".env"
-        env_file_encoding = "utf-8"
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    @model_validator(mode="after")
+    def _derive_defaults(self) -> "Settings":
+        if not self.CHECKER_URL:
+            self.CHECKER_URL = f"http://127.0.0.1:{self.CHECKER_PORT}"
+        return self
+
 
 config = Settings()
 
@@ -87,10 +95,13 @@ from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 
+
 def make_bot() -> Bot:
     api = TelegramAPIServer(
         base=config.TELEGRAM_API_URL + "/bot{token}/{method}",
         file=config.TELEGRAM_API_URL + "/file/bot{token}/{path}",
     )
-    return Bot(token=config.BOT_TOKEN.get_secret_value(), session=AiohttpSession(api=api))
-
+    return Bot(
+        token=config.BOT_TOKEN.get_secret_value(),
+        session=AiohttpSession(api=api),
+    )

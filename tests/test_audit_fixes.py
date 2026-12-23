@@ -1,0 +1,312 @@
+import asyncio
+import inspect
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+os.environ.setdefault("BOT_TOKEN", "123456:TESTTOKEN")
+os.environ.setdefault("ADMIN_IDS", "[12345]")
+os.environ.setdefault("DB_URL", "postgresql+asyncpg://user:pass@127.0.0.1/testdb")
+os.environ.setdefault("CRYPTO_BOT_TOKEN", "12345:TESTCRYPTO")
+
+
+class SettingsAndConfigTests(unittest.TestCase):
+    def test_settings_sections_and_resource_defaults(self):
+        import settings
+
+        required_dicts = [
+            "COLLECTOR_SETTINGS",
+            "CHECKER_SETTINGS",
+            "PROXY_POOL_SETTINGS",
+            "GEOIP_SETTINGS",
+            "STABILITY_SETTINGS",
+            "RECHECK_SETTINGS",
+            "SUBSCRIPTION_SETTINGS",
+            "TG_PROXY_SETTINGS",
+            "DATABASE_SETTINGS",
+            "BATCH_PROCESSOR_SETTINGS",
+            "WORKER_SETTINGS",
+            "BEAT_SCHEDULE",
+            "BOT_SETTINGS",
+            "RU_PROXY_MONITOR_SETTINGS",
+        ]
+        for name in required_dicts:
+            self.assertTrue(hasattr(settings, name), f"Missing {name} in settings.py")
+            self.assertIsInstance(getattr(settings, name), dict)
+
+        self.assertGreater(len(settings.FIXED_SOURCE_URLS), 0)
+        self.assertLessEqual(settings.DATABASE_SETTINGS["pool_size"], 10)
+        self.assertLessEqual(settings.CHECKER_SETTINGS["max_concurrent"], 32)
+        self.assertLessEqual(settings.COLLECTOR_SETTINGS["max_workers"], 32)
+        self.assertGreaterEqual(settings.BEAT_SCHEDULE["collector_interval"], 1800)
+
+    def test_config_derives_checker_url_from_port(self):
+        from config import Settings
+
+        s = Settings(
+            _env_file=None,
+            BOT_TOKEN="123:ABC",
+            ADMIN_IDS=[1],
+            DB_URL="postgresql+asyncpg://u:p@127.0.0.1/db",
+            CRYPTO_BOT_TOKEN="123:DEF",
+            CHECKER_PORT=9099,
+            CHECKER_URL="",
+        )
+        self.assertEqual(s.CHECKER_URL, "http://127.0.0.1:9099")
+
+        s2 = Settings(
+            _env_file=None,
+            BOT_TOKEN="123:ABC",
+            ADMIN_IDS=[1],
+            DB_URL="postgresql+asyncpg://u:p@127.0.0.1/db",
+            CRYPTO_BOT_TOKEN="123:DEF",
+            CHECKER_PORT=9099,
+            CHECKER_URL="http://10.0.0.2:8081",
+        )
+        self.assertEqual(s2.CHECKER_URL, "http://10.0.0.2:8081")
+
+    def test_ecosystem_config_uses_dynamic_paths(self):
+        content = (ROOT_DIR / "ecosystem.config.js").read_text(encoding="utf-8")
+        self.assertNotIn("/root/Projects/vless-vpn-bot", content)
+        self.assertIn("path.resolve(__dirname)", content)
+        self.assertIn("MALLOC_ARENA_MAX", content)
+
+        if subprocess.run(["which", "node"], capture_output=True).returncode == 0:
+            proc = subprocess.run(
+                [
+                    "node",
+                    "-e",
+                    "const cfg = require('./ecosystem.config.js'); "
+                    "console.log(JSON.stringify(cfg.apps.map(a => ({name: a.name, cwd: a.cwd}))));",
+                ],
+                cwd=str(ROOT_DIR),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            apps = json.loads(proc.stdout)
+            self.assertEqual(len(apps), 5)
+            for app in apps:
+                self.assertEqual(app["cwd"], str(ROOT_DIR))
+
+
+class CheckerAndProtocolFixTests(unittest.IsolatedAsyncioTestCase):
+    def test_vless_checker_parse_config_all_protocols(self):
+        from utils.checker import VlessChecker
+
+        vless = "vless://f189684b-6213-4c0d-a2e3-cb8860f5d4c5@1.2.3.4:443?security=tls#v"
+        trojan = "trojan://pass@1.2.3.4:443?security=tls#t"
+        hy2 = "hy2://pass@1.2.3.4:443?sni=example.com#h"
+        hysteria2 = "hysteria2://pass@1.2.3.4:443?sni=example.com#h2"
+        tuic = "tuic://uuid-val:pass@1.2.3.4:443?sni=example.com#tu"
+
+        for link in (vless, trojan, hy2, hysteria2, tuic):
+            parsed = VlessChecker.parse_config(link)
+            self.assertIsNotNone(parsed, f"Failed to parse: {link}")
+            self.assertEqual(parsed["server"], "1.2.3.4")
+            self.assertEqual(parsed["port"], 443)
+
+    async def test_quic_protocols_skip_tcp_precheck(self):
+        from utils.checker import VlessChecker
+
+        hy2 = "hy2://secret@1.2.3.4:443?sni=example.com#test"
+        with (
+            patch.object(VlessChecker, "_check_tcp", new_callable=AsyncMock) as mock_tcp,
+            patch.object(
+                VlessChecker,
+                "_check_via_checker",
+                new_callable=AsyncMock,
+                return_value=(True, "🇩🇪 Germany", 42, 30.0, True, False, "OK", hy2),
+            ) as mock_checker,
+        ):
+            res = await VlessChecker.process_subscription(hy2, skip_speed=True)
+            mock_tcp.assert_not_awaited()
+            mock_checker.assert_awaited_once_with(hy2, skip_speed=True)
+            self.assertTrue(res[0])
+            self.assertEqual(res[1], "🇩🇪 Germany")
+
+    async def test_skip_speed_true_skips_quick_speed_probe(self):
+        from aiohttp.test_utils import make_mocked_request
+        from config import config
+        from utils.checker import service
+
+        fake_proc = SimpleNamespace(returncode=0)
+        fake_session = AsyncMock()
+        fake_session.__aenter__ = AsyncMock(return_value=fake_session)
+        fake_session.__aexit__ = AsyncMock(return_value=False)
+
+        req = make_mocked_request("POST", "/check")
+        req.json = AsyncMock(
+            return_value={
+                "config": "vless://f189684b-6213-4c0d-a2e3-cb8860f5d4c5@1.2.3.4:443?security=tls",
+                "skip_speed": True,
+            }
+        )
+
+        with (
+            patch.object(config, "CHECKER_USE_RU_PROXY_CHAIN", False),
+            patch.object(
+                service.XrayExecutor,
+                "start_xray",
+                new_callable=AsyncMock,
+                return_value=(fake_proc, 12345, "/tmp/xray_test.json"),
+            ),
+            patch.object(service.XrayExecutor, "cleanup", new_callable=AsyncMock),
+            patch.object(service, "_make_proxy_session", return_value=fake_session),
+            patch.object(
+                service,
+                "check_connectivity",
+                new_callable=AsyncMock,
+                return_value=(True, 120, "OK"),
+            ),
+            patch.object(service, "quick_speed_probe", new_callable=AsyncMock) as mock_quick,
+            patch.object(service, "_ru_speed_probe", new_callable=AsyncMock) as mock_ru_speed,
+            patch.object(
+                service,
+                "probe_geoip",
+                new_callable=AsyncMock,
+                return_value={"region": "🇩🇪 Germany", "ip": "1.2.3.4"},
+            ),
+            patch.object(service, "_populate_ai_and_ads", new_callable=AsyncMock),
+        ):
+            resp = await service.check_handler(req)
+            body = json.loads(resp.text)
+            self.assertTrue(body["success"])
+            self.assertEqual(body["latency"], 120)
+            mock_quick.assert_not_awaited()
+            mock_ru_speed.assert_not_awaited()
+
+    def test_singbox_generator_supports_tuic(self):
+        from utils.checker.singbox_executor import _parse_tuic
+        from utils.singbox import SingBoxGenerator
+
+        parsed = _parse_tuic("tuic://11111111-2222-3333-4444-555555555555:pw@1.2.3.4:443?sni=test.com#MyTuic")
+        self.assertIsNotNone(parsed)
+        parsed["name"] = "MyTuic"
+        raw = SingBoxGenerator.generate([parsed])
+        cfg = json.loads(raw)
+        tuic_obs = [o for o in cfg["outbounds"] if o.get("type") == "tuic"]
+        self.assertEqual(len(tuic_obs), 1)
+        self.assertEqual(tuic_obs[0]["server"], "1.2.3.4")
+        self.assertEqual(tuic_obs[0]["uuid"], "11111111-2222-3333-4444-555555555555")
+
+
+class BatchAndCollectorOptimizationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cpu_adaptive_processor_collect_results_false(self):
+        from utils.batch_processor import CpuAdaptiveProcessor
+
+        processed = []
+
+        async def worker_fn(x):
+            processed.append(x)
+            return True, x * 2
+
+        proc = CpuAdaptiveProcessor(initial_workers=2, min_workers=1, max_workers=4)
+        res = await proc.process(list(range(20)), worker_fn, collect_results=False)
+        self.assertEqual(res.total, 20)
+        self.assertEqual(res.success, 20)
+        self.assertEqual(res.failed, 0)
+        self.assertEqual(res.items, [])
+        self.assertEqual(len(processed), 20)
+
+    def test_collector_reexports_fixed_sources_from_settings(self):
+        import settings
+        from utils.collector import FIXED_SOURCE_URLS
+
+        self.assertIs(FIXED_SOURCE_URLS, settings.FIXED_SOURCE_URLS)
+
+    async def test_smart_alerts_extracts_user_ids_from_orm_objects(self):
+        from utils.smart_alerts import SmartAlerts
+
+        fake_users = [SimpleNamespace(id=101), SimpleNamespace(id=202)]
+        fake_bot = AsyncMock()
+        fake_bot.send_message = AsyncMock()
+
+        with (
+            patch.object(
+                SmartAlerts,
+                "_pop_accumulated",
+                new_callable=AsyncMock,
+                return_value=({"🇩🇪 Germany": 25}, set()),
+            ),
+            patch(
+                "utils.smart_alerts.UserRepo.get_all_users",
+                new_callable=AsyncMock,
+                return_value=fake_users,
+            ),
+        ):
+            await SmartAlerts.send_daily_digest(bot=fake_bot)
+
+        sent_ids = {call.args[0] for call in fake_bot.send_message.await_args_list}
+        self.assertEqual(sent_ids, {101, 202})
+
+
+class HandlerBugFixTests(unittest.IsolatedAsyncioTestCase):
+    def test_no_hardcoded_contacts_or_ips_in_handlers(self):
+        start_src = (ROOT_DIR / "handlers/user/start.py").read_text(encoding="utf-8")
+        self.assertNotIn("@RewiX_X", start_src)
+        self.assertNotIn("@RewFeedBackBot", start_src)
+        self.assertIn("config.SUPPORT_USERNAME", start_src)
+        self.assertIn("config.FEEDBACK_BOT_USERNAME", start_src)
+
+        mon_src = (ROOT_DIR / "utils/ru_proxy_monitor.py").read_text(encoding="utf-8")
+        self.assertNotIn("94.156.179.21", mon_src)
+
+        bc_src = (ROOT_DIR / "handlers/admin/broadcast.py").read_text(encoding="utf-8")
+        self.assertNotIn('"admin_menu"', bc_src)
+        self.assertNotIn("assert from_chat", bc_src)
+
+    def test_delete_sub_accepts_state_and_does_not_mutate_callback(self):
+        from handlers.admin.inventory import delete as delete_mod
+
+        sig = inspect.signature(delete_mod.delete_sub)
+        self.assertIn("state", sig.parameters)
+        src = inspect.getsource(delete_mod.delete_sub)
+        self.assertNotIn("callback.data =", src)
+
+    def test_user_router_has_no_duplicate_donate_router(self):
+        src = (ROOT_DIR / "handlers/user/router.py").read_text(encoding="utf-8")
+        self.assertNotIn("donate", src)
+
+    async def test_admin_auth_middleware_blocks_non_admin(self):
+        from aiogram.types import CallbackQuery
+        from handlers.admin.router import AdminAuthMiddleware
+
+        mw = AdminAuthMiddleware()
+        called = False
+
+        async def next_handler(event, data):
+            nonlocal called
+            called = True
+            return "ok"
+
+        fake_cb = SimpleNamespace(
+            from_user=SimpleNamespace(id=999999999),
+            answer=AsyncMock(),
+        )
+        # Non-admin should be blocked
+        res = await mw(next_handler, fake_cb, {})
+        self.assertIsNone(res)
+        self.assertFalse(called)
+
+        # Admin (12345 from env default) should pass
+        fake_admin_cb = SimpleNamespace(
+            from_user=SimpleNamespace(id=12345),
+            answer=AsyncMock(),
+        )
+        res2 = await mw(next_handler, fake_admin_cb, {})
+        self.assertEqual(res2, "ok")
+        self.assertTrue(called)
+
+
+if __name__ == "__main__":
+    unittest.main()

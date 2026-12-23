@@ -1,15 +1,17 @@
 import asyncio
 import html
 import logging
-from typing import Dict, Any, cast
-import uuid
-
-import redis.asyncio as redis
-
+from typing import Any, Dict
 
 from celery_app import app
-from config import config, make_bot
-from tasks.base import OptimizedTask, setup_log_rotation, setup_loop_exception_handler_async
+from config import make_bot
+from settings import TG_PROXY_SETTINGS
+from tasks.base import (
+    OptimizedTask,
+    setup_log_rotation,
+    setup_loop_exception_handler_async,
+)
+from utils.redis_lock import acquire_redis_lock, release_redis_lock
 from utils.reporter import Reporter
 from utils.tg_proxy import TelegramProxyService
 
@@ -17,52 +19,7 @@ logger = logging.getLogger(__name__)
 
 
 TG_PROXY_LOCK_KEY = "lock:tasks:tg_proxy_update"
-TG_PROXY_LOCK_TTL_SEC = 1200
-
-
-async def _acquire_tg_proxy_lock() -> tuple[redis.Redis | None, str | None]:
-    client = None
-    try:
-        client = redis.from_url(config.REDIS_URL, decode_responses=True)
-        token = uuid.uuid4().hex
-        acquired = await client.set(
-            TG_PROXY_LOCK_KEY,
-            token,
-            ex=TG_PROXY_LOCK_TTL_SEC,
-            nx=True,
-        )
-        if acquired:
-            return client, token
-    except Exception as e:
-        logger.warning(f"_acquire_tg_proxy_lock error: {e}")
-
-    if client is not None:
-        try:
-            await client.close()
-        except Exception as e:
-            logger.warning(f"_acquire_tg_proxy_lock close error: {e}")
-    return None, None
-
-
-async def _release_tg_proxy_lock(client: redis.Redis | None, token: str | None) -> None:
-    if client is None or token is None:
-        return
-
-    try:
-        await cast(Any, client).eval(
-            "if redis.call('get', KEYS[1]) == ARGV[1] then "
-            "return redis.call('del', KEYS[1]) else return 0 end",
-            1,
-            TG_PROXY_LOCK_KEY,
-            token,
-        )
-    except Exception as e:
-        logger.warning(f"_release_tg_proxy_lock error: {e}")
-    finally:
-        try:
-            await client.close()
-        except Exception as e:
-            logger.warning(f"_release_tg_proxy_lock close error: {e}")
+TG_PROXY_LOCK_TTL_SEC = int(TG_PROXY_SETTINGS.get("lock_ttl_sec", 1200))
 
 
 @app.task(
@@ -79,13 +36,17 @@ async def update_tg_proxy_task() -> Dict[str, Any]:
     lock_token: str | None = None
     bot = make_bot()
     try:
-        lock_client, lock_token = await _acquire_tg_proxy_lock()
+        lock_client, lock_token = await acquire_redis_lock(
+            TG_PROXY_LOCK_KEY,
+            TG_PROXY_LOCK_TTL_SEC,
+        )
         if lock_client is None:
             await Reporter.send_system_log(
                 bot,
                 "TG Proxy update skipped: previous run is still active",
             )
             return {"status": "skipped", "reason": "already_running"}
+
         result = await TelegramProxyService.refresh_cache()
 
         parsed_unique = int(result.get("parsed", 0) or 0)
@@ -127,7 +88,7 @@ async def update_tg_proxy_task() -> Dict[str, Any]:
                 parsed = int(stat.get("parsed", 0) or 0)
                 unique = int(stat.get("unique", 0) or 0)
                 lines.append(
-                    f"• raw={raw}, parsed={parsed}, unique={unique} | <code>{html.escape(source)}</code>"
+                    f"• raw={raw}, parsed={parsed}, unique={unique} | <code>{source}</code>"
                 )
 
         proxies = result.get("proxies", [])
@@ -153,4 +114,4 @@ async def update_tg_proxy_task() -> Dict[str, Any]:
             await bot.session.close()
         except Exception:
             pass
-        await _release_tg_proxy_lock(lock_client, lock_token)
+        await release_redis_lock(TG_PROXY_LOCK_KEY, lock_client, lock_token)

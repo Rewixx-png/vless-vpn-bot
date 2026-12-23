@@ -1,14 +1,14 @@
 import asyncio
 import logging
-from datetime import datetime, time, timedelta
-from utils.state import BotState
-from config import config
+from datetime import datetime, time, timedelta, timezone
+
+from settings import BOT_SETTINGS
 
 logger = logging.getLogger("Scheduler")
 
 
 class BackgroundTasks:
-    _tasks = []
+    _tasks: list[asyncio.Task] = []
     _is_running = False
 
     @classmethod
@@ -45,22 +45,21 @@ class BackgroundTasks:
         from utils.smart_alerts import SmartAlerts
 
         await asyncio.sleep(60)
+        digest_hour = int(BOT_SETTINGS.get("daily_digest_hour_utc", 9))
+        digest_minute = int(BOT_SETTINGS.get("daily_digest_minute_utc", 0))
+        target_time = time(digest_hour, digest_minute)
 
         while cls._is_running:
             try:
-                now = datetime.now()
-                target_time = time(9, 0)
+                now = datetime.now(timezone.utc)
+                next_run = datetime.combine(now.date(), target_time, tzinfo=timezone.utc)
+                if now >= next_run:
+                    next_run += timedelta(days=1)
 
-                if now.time() >= target_time:
-                    next_run = datetime.combine(now.date(), target_time) + timedelta(
-                        days=1
-                    )
-                else:
-                    next_run = datetime.combine(now.date(), target_time)
-
-                wait_seconds = (next_run - now).total_seconds()
+                wait_seconds = max(1.0, (next_run - now).total_seconds())
                 logger.info(
-                    f"⏰ Daily digest scheduled for {next_run.strftime('%Y-%m-%d %H:%M:%S')} UTC (12:00 MSK), waiting {wait_seconds / 3600:.1f} hours"
+                    f"⏰ Daily digest scheduled for {next_run.strftime('%Y-%m-%d %H:%M:%S')} UTC, "
+                    f"waiting {wait_seconds / 3600:.1f} hours"
                 )
 
                 await asyncio.sleep(wait_seconds)

@@ -1,7 +1,8 @@
+import asyncio
 import json
-from redis import Redis
 from typing import Any, cast
 
+import redis.asyncio as aioredis
 from aiogram import Router, F
 from aiogram.types import Message, CallbackQuery
 from aiogram.fsm.context import FSMContext
@@ -16,7 +17,8 @@ from handlers.admin.utils import admin_edit_or_answer
 from tasks import run_collector_task
 from celery_app import app as celery_app
 from utils.reporter import Reporter
-from utils.collector import FIXED_SOURCE_URLS
+from utils.collector import FIXED_SOURCE_URLS, SubscriptionCollector
+from utils.redis_lock import close_redis_client
 
 router = Router()
 
@@ -25,10 +27,9 @@ class SourceStates(StatesGroup):
     waiting_for_url = State()
 
 
-def _get_collector_runtime_status() -> dict[str, Any]:
-    active_ids = []
-    reserved_ids = []
-    queue_len = 0
+def _inspect_collector_sync() -> tuple[list[str], list[str]]:
+    active_ids: list[str] = []
+    reserved_ids: list[str] = []
 
     try:
         inspector = celery_app.control.inspect(timeout=1)
@@ -47,16 +48,22 @@ def _get_collector_runtime_status() -> dict[str, Any]:
     except Exception:
         pass
 
+    return active_ids, reserved_ids
+
+
+async def _get_collector_runtime_status() -> dict[str, Any]:
+    active_ids, reserved_ids = await asyncio.to_thread(_inspect_collector_sync)
+    queue_len = 0
+
+    redis_client = None
     try:
-        redis_client = Redis.from_url(config.REDIS_URL, decode_responses=True)
-        llen_val = redis_client.llen("low_priority")
-        if isinstance(llen_val, int):
-            queue_len = llen_val
-        else:
-            queue_len = 0
-        redis_client.close()
+        redis_client = aioredis.from_url(config.REDIS_URL, decode_responses=True)
+        llen_val = await redis_client.llen("low_priority")
+        queue_len = int(llen_val) if isinstance(llen_val, int) else 0
     except Exception:
         queue_len = 0
+    finally:
+        await close_redis_client(redis_client)
 
     return {
         "active_ids": active_ids,
@@ -75,9 +82,13 @@ async def show_sources_menu(callback: CallbackQuery, state: FSMContext):
     fixed_total = len(FIXED_SOURCE_URLS)
     fixed_set = set(FIXED_SOURCE_URLS)
     enabled_urls = [str(getattr(s, "url")) for s in sources if bool(getattr(s, "is_enabled"))]
-    accepted_custom = len([url for url in enabled_urls if url in fixed_set])
+    accepted_custom = (
+        len(enabled_urls)
+        if SubscriptionCollector.ALLOW_CUSTOM_SOURCES
+        else len([url for url in enabled_urls if url in fixed_set])
+    )
     ignored_custom = max(enabled_count - accepted_custom, 0)
-    runtime = _get_collector_runtime_status()
+    runtime = await _get_collector_runtime_status()
 
     last_run_raw = await SystemRepo.get_config("collector_last_run")
     last_run_block = ""
@@ -166,7 +177,7 @@ async def add_source(message: Message, state: FSMContext):
 
     success = await SourceRepo.add_source(url, title=cast(Any, None))
     if success:
-        is_accepted = url in set(FIXED_SOURCE_URLS)
+        is_accepted = SubscriptionCollector.ALLOW_CUSTOM_SOURCES or (url in set(FIXED_SOURCE_URLS))
         await Reporter.send_admin_action(
             message.bot,
             f"Source added by admin {message.from_user.id}: {url}",
@@ -235,7 +246,7 @@ async def force_run_collector(callback: CallbackQuery):
         return
     if not callback.bot or not callback.from_user:
         return
-    runtime = _get_collector_runtime_status()
+    runtime = await _get_collector_runtime_status()
     task = getattr(run_collector_task, "delay")()
     await Reporter.send_admin_action(
         callback.bot,
@@ -248,7 +259,11 @@ async def force_run_collector(callback: CallbackQuery):
     fixed_total = len(FIXED_SOURCE_URLS)
     fixed_set = set(FIXED_SOURCE_URLS)
     enabled_urls = [str(getattr(s, "url")) for s in sources if bool(getattr(s, "is_enabled"))]
-    accepted_custom = len([url for url in enabled_urls if url in fixed_set])
+    accepted_custom = (
+        len(enabled_urls)
+        if SubscriptionCollector.ALLOW_CUSTOM_SOURCES
+        else len([url for url in enabled_urls if url in fixed_set])
+    )
     ignored_custom = max(enabled_count - accepted_custom, 0)
 
     active_note = ""

@@ -60,3 +60,12 @@ storage/*.zip
 *.tar.gz
 *.rar
 *.pth.tar
+.oom_history
+crash_log.txt
+
+# AI-агенты и кэш тестов
+.omo/
+.sisyphus/
+thoughts/
+.opencodeignore
+.pytest_cache/

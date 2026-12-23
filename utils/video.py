@@ -4,15 +4,17 @@ import asyncio
 import aiohttp
 from aiogram.types import FSInputFile
 from config import config
+from settings import BOT_SETTINGS
 
 logger = logging.getLogger("VideoManager")
 
 
 class VideoManager:
     SOURCE_URL = config.VIDEO_SOURCE_URL
-    
-    RAW_PATH = "storage/video_raw.mp4"
-    PROCESSED_PATH = "storage/video_smooth_60fps.mp4"
+
+    RAW_PATH = str(BOT_SETTINGS.get("video_raw_path", "storage/video_raw.mp4"))
+    PROCESSED_PATH = str(BOT_SETTINGS.get("video_processed_path", "storage/video_smooth_60fps.mp4"))
+    FFMPEG_TIMEOUT = int(BOT_SETTINGS.get("video_ffmpeg_timeout", 120))
     
     _file_id: str | None = None
     _ready: bool = False
@@ -92,7 +94,7 @@ class VideoManager:
             )
             
             try:
-                await asyncio.wait_for(process.wait(), timeout=120)
+                await asyncio.wait_for(process.wait(), timeout=cls.FFMPEG_TIMEOUT)
             except asyncio.TimeoutError:
                 process.kill()
                 raise Exception("FFmpeg timeout")

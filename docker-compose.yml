@@ -1,5 +1,10 @@
 version: "3.8"
 
+x-common-env: &common-env
+  PYTHONOPTIMIZE: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  MALLOC_ARENA_MAX: "2"
+
 services:
   bot:
     build: .
@@ -10,8 +15,7 @@ services:
     env_file:
       - .env
     environment:
-      - PYTHONOPTIMIZE=1
-      - PYTHONDONTWRITEBYTECODE=1
+      <<: *common-env
 
   checker:
     build: .
@@ -21,6 +25,8 @@ services:
     command: python utils/checker/service.py
     env_file:
       - .env
+    environment:
+      <<: *common-env
 
   worker_high:
     build: .
@@ -30,6 +36,8 @@ services:
     command: python -m celery -A celery_app worker -n worker_high@%h -Q high_priority -c 1 --prefetch-multiplier=1
     env_file:
       - .env
+    environment:
+      <<: *common-env
 
   worker_low:
     build: .
@@ -39,6 +47,8 @@ services:
     command: python -m celery -A celery_app worker -n worker_low@%h -Q low_priority -c 1 --prefetch-multiplier=1
     env_file:
       - .env
+    environment:
+      <<: *common-env
 
   beat:
     build: .
@@ -48,6 +58,8 @@ services:
     command: python -m celery -A celery_app beat
     env_file:
       - .env
+    environment:
+      <<: *common-env
 
   ru_proxy_monitor:
     build: .
@@ -57,3 +69,5 @@ services:
     command: python utils/ru_proxy_monitor.py
     env_file:
       - .env
+    environment:
+      <<: *common-env

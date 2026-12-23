@@ -6,9 +6,9 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select, delete, update, func, text, or_
 from sqlalchemy.orm import load_only
 from database.core import async_session_factory
-from database.models import Subscription
-from database.repo.blacklist import BlacklistRepo
+from database.models import BlacklistedItem, Subscription
 from config import config
+from settings import DATABASE_SETTINGS, SUBSCRIPTION_SETTINGS
 
 _SERVER_ADDR_RE = re.compile(r'@([^@:/?#\s]+):\d+', re.ASCII)
 
@@ -16,11 +16,17 @@ logger = logging.getLogger(__name__)
 
 _session_factory = async_session_factory
 
-_cache = {}
-_cache_ttl = {}
-_MIN_ACTIVE_SPEED_MBPS = 1.0
-_DEACTIVATE_DEATH_COUNT = 3
-_PURGE_DEATH_COUNT = 10
+_cache: dict[str, Any] = {}
+_cache_ttl: dict[str, float] = {}
+_MAX_CACHE_ENTRIES = 128
+_MIN_ACTIVE_SPEED_MBPS = float(SUBSCRIPTION_SETTINGS.get("min_active_speed_mbps", 1.0))
+_DEACTIVATE_DEATH_COUNT = int(SUBSCRIPTION_SETTINGS.get("deactivate_death_count", 3))
+_PURGE_DEATH_COUNT = int(SUBSCRIPTION_SETTINGS.get("purge_death_count", 10))
+_HIGH_SPEED_TAG_MBPS = float(SUBSCRIPTION_SETTINGS.get("high_speed_tag_mbps", 100.0))
+_STABLE_MIN_STREAK = int(SUBSCRIPTION_SETTINGS.get("stable_min_streak", 144))
+_AUTO_CLEAN_MINUTES = int(SUBSCRIPTION_SETTINGS.get("auto_clean_minutes", 30))
+_REGIONS_CACHE_TTL = int(SUBSCRIPTION_SETTINGS.get("regions_cache_ttl", 60))
+_BATCH_CHUNK_SIZE = max(50, int(DATABASE_SETTINGS.get("batch_chunk_size", 250)))
 
 _TAG_PATTERNS = {
     "mts": [
@@ -90,8 +96,19 @@ def _get_cached(key: str, ttl: int = 300):
 
 
 def _set_cached(key: str, value: Any, ttl: int = 300):
+    now = time.time()
+    if len(_cache) >= _MAX_CACHE_ENTRIES:
+        expired = [k for k, exp in _cache_ttl.items() if exp <= now]
+        for k in expired:
+            _cache.pop(k, None)
+            _cache_ttl.pop(k, None)
+        if len(_cache) >= _MAX_CACHE_ENTRIES:
+            oldest_key = min(_cache_ttl, key=_cache_ttl.get, default=None)
+            if oldest_key is not None:
+                _cache.pop(oldest_key, None)
+                _cache_ttl.pop(oldest_key, None)
     _cache[key] = value
-    _cache_ttl[key] = time.time() + ttl
+    _cache_ttl[key] = now + ttl
 
 
 def _invalidate_cache(pattern: str = None):
@@ -260,7 +277,7 @@ class SubRepo:
                 )
 
                 if auto_clean:
-                    time_threshold = datetime.now(timezone.utc) - timedelta(minutes=30)
+                    time_threshold = datetime.now(timezone.utc) - timedelta(minutes=_AUTO_CLEAN_MINUTES)
                     stmt = stmt.where(Subscription.last_checked_at >= time_threshold)
 
                 if regions:
@@ -276,7 +293,7 @@ class SubRepo:
                         stmt = stmt.where(Subscription.ai_available == True)
 
                     if "fast" in normalized_tags:
-                        stmt = stmt.where(Subscription.speed_mbps >= 100.0)
+                        stmt = stmt.where(Subscription.speed_mbps >= _HIGH_SPEED_TAG_MBPS)
 
                     if "wl" in normalized_tags:
                         stmt = stmt.where(
@@ -292,7 +309,7 @@ class SubRepo:
                         )
 
                     if "stable" in normalized_tags:
-                        stmt = stmt.where(Subscription.stability_streak >= 144)
+                        stmt = stmt.where(Subscription.stability_streak >= _STABLE_MIN_STREAK)
 
                     if "no_ads" in normalized_tags:
                         stmt = stmt.where(Subscription.no_ads == True)
@@ -455,7 +472,7 @@ class SubRepo:
     async def get_regions(protocol: str = None):
         try:
             cache_key = f"regions_{protocol}"
-            cached = _get_cached(cache_key, ttl=60)
+            cached = _get_cached(cache_key, ttl=_REGIONS_CACHE_TTL)
             if cached is not None:
                 return cached
 
@@ -467,7 +484,7 @@ class SubRepo:
                 stmt = stmt.distinct().order_by(Subscription.region)
                 result = await session.execute(stmt)
                 regions = result.scalars().all()
-                _set_cached(cache_key, regions, ttl=60)
+                _set_cached(cache_key, regions, ttl=_REGIONS_CACHE_TTL)
                 return regions
         except Exception as e:
             logger.error(f"get_regions error: {e}")
@@ -564,89 +581,91 @@ class SubRepo:
             ]
 
             async with async_session_factory() as session:
-                case_active = []
-                case_latency = []
-                case_speed = []
-                case_ai = []
-                case_no_ads = []
-                case_death = []
-                case_checked_at = []
-                ids = []
-
-                for upd in normalized_updates:
-                    sub_id = upd["id"]
-                    status = upd["check_status"]
-                    ids.append(sub_id)
-
-                    if status == "alive":
-                        case_active.append(f"WHEN {sub_id} THEN true")
-                        case_latency.append(f"WHEN {sub_id} THEN {upd['latency_ms']}")
-                        case_speed.append(f"WHEN {sub_id} THEN {upd['speed_mbps']}")
-                        case_ai.append(
-                            f"WHEN {sub_id} THEN {str(upd['ai_available']).lower()}"
-                        )
-                        case_no_ads.append(
-                            f"WHEN {sub_id} THEN {str(upd['no_ads']).lower()}"
-                        )
-                        case_death.append(f"WHEN {sub_id} THEN 0")
-                        case_checked_at.append(f"WHEN {sub_id} THEN NOW()")
-                        continue
-
-                    if status == "dead":
-                        case_active.append(
-                            "WHEN "
-                            f"{sub_id} THEN CASE WHEN death_count + 1 >= {_DEACTIVATE_DEATH_COUNT} "
-                            "THEN false ELSE true END"
-                        )
-                        case_latency.append(
-                            "WHEN "
-                            f"{sub_id} THEN CASE WHEN death_count + 1 >= {_DEACTIVATE_DEATH_COUNT} "
-                            "THEN 9999 ELSE latency_ms END"
-                        )
-                        case_speed.append(
-                            "WHEN "
-                            f"{sub_id} THEN CASE WHEN death_count + 1 >= {_DEACTIVATE_DEATH_COUNT} "
-                            "THEN 0.0 ELSE speed_mbps END"
-                        )
-                        case_ai.append(
-                            "WHEN "
-                            f"{sub_id} THEN CASE WHEN death_count + 1 >= {_DEACTIVATE_DEATH_COUNT} "
-                            "THEN false ELSE ai_available END"
-                        )
-                        case_no_ads.append(
-                            "WHEN "
-                            f"{sub_id} THEN CASE WHEN death_count + 1 >= {_DEACTIVATE_DEATH_COUNT} "
-                            "THEN false ELSE no_ads END"
-                        )
-                        case_death.append(f"WHEN {sub_id} THEN death_count + 1")
-                        case_checked_at.append(f"WHEN {sub_id} THEN NOW()")
-                        continue
-
-                    case_active.append(f"WHEN {sub_id} THEN is_active")
-                    case_latency.append(f"WHEN {sub_id} THEN latency_ms")
-                    case_speed.append(f"WHEN {sub_id} THEN speed_mbps")
-                    case_ai.append(f"WHEN {sub_id} THEN ai_available")
-                    case_no_ads.append(f"WHEN {sub_id} THEN no_ads")
-                    case_death.append(f"WHEN {sub_id} THEN death_count")
-                    case_checked_at.append(f"WHEN {sub_id} THEN last_checked_at")
-
-                sql = text(
-                    f"""
-                    UPDATE subscriptions
-                    SET
-                        is_active = CASE id {' '.join(case_active)} ELSE is_active END,
-                        latency_ms = CASE id {' '.join(case_latency)} ELSE latency_ms END,
-                        speed_mbps = CASE id {' '.join(case_speed)} ELSE speed_mbps END,
-                        ai_available = CASE id {' '.join(case_ai)} ELSE ai_available END,
-                        no_ads = CASE id {' '.join(case_no_ads)} ELSE no_ads END,
-                        death_count = CASE id {' '.join(case_death)} ELSE death_count END,
-                        last_checked_at = CASE id {' '.join(case_checked_at)} ELSE last_checked_at END
-                    WHERE id IN ({','.join(map(str, ids))})
-                    """
-                )
-
                 try:
-                    await session.execute(sql)
+                    for offset in range(0, len(normalized_updates), _BATCH_CHUNK_SIZE):
+                        chunk = normalized_updates[offset : offset + _BATCH_CHUNK_SIZE]
+                        case_active = []
+                        case_latency = []
+                        case_speed = []
+                        case_ai = []
+                        case_no_ads = []
+                        case_death = []
+                        case_checked_at = []
+                        ids = []
+
+                        for upd in chunk:
+                            sub_id = upd["id"]
+                            status = upd["check_status"]
+                            ids.append(sub_id)
+
+                            if status == "alive":
+                                case_active.append(f"WHEN {sub_id} THEN true")
+                                case_latency.append(f"WHEN {sub_id} THEN {upd['latency_ms']}")
+                                case_speed.append(f"WHEN {sub_id} THEN {upd['speed_mbps']}")
+                                case_ai.append(
+                                    f"WHEN {sub_id} THEN {str(upd['ai_available']).lower()}"
+                                )
+                                case_no_ads.append(
+                                    f"WHEN {sub_id} THEN {str(upd['no_ads']).lower()}"
+                                )
+                                case_death.append(f"WHEN {sub_id} THEN 0")
+                                case_checked_at.append(f"WHEN {sub_id} THEN NOW()")
+                                continue
+
+                            if status == "dead":
+                                case_active.append(
+                                    "WHEN "
+                                    f"{sub_id} THEN CASE WHEN death_count + 1 >= {_DEACTIVATE_DEATH_COUNT} "
+                                    "THEN false ELSE true END"
+                                )
+                                case_latency.append(
+                                    "WHEN "
+                                    f"{sub_id} THEN CASE WHEN death_count + 1 >= {_DEACTIVATE_DEATH_COUNT} "
+                                    "THEN 9999 ELSE latency_ms END"
+                                )
+                                case_speed.append(
+                                    "WHEN "
+                                    f"{sub_id} THEN CASE WHEN death_count + 1 >= {_DEACTIVATE_DEATH_COUNT} "
+                                    "THEN 0.0 ELSE speed_mbps END"
+                                )
+                                case_ai.append(
+                                    "WHEN "
+                                    f"{sub_id} THEN CASE WHEN death_count + 1 >= {_DEACTIVATE_DEATH_COUNT} "
+                                    "THEN false ELSE ai_available END"
+                                )
+                                case_no_ads.append(
+                                    "WHEN "
+                                    f"{sub_id} THEN CASE WHEN death_count + 1 >= {_DEACTIVATE_DEATH_COUNT} "
+                                    "THEN false ELSE no_ads END"
+                                )
+                                case_death.append(f"WHEN {sub_id} THEN death_count + 1")
+                                case_checked_at.append(f"WHEN {sub_id} THEN NOW()")
+                                continue
+
+                            case_active.append(f"WHEN {sub_id} THEN is_active")
+                            case_latency.append(f"WHEN {sub_id} THEN latency_ms")
+                            case_speed.append(f"WHEN {sub_id} THEN speed_mbps")
+                            case_ai.append(f"WHEN {sub_id} THEN ai_available")
+                            case_no_ads.append(f"WHEN {sub_id} THEN no_ads")
+                            case_death.append(f"WHEN {sub_id} THEN death_count")
+                            case_checked_at.append(f"WHEN {sub_id} THEN last_checked_at")
+
+                        sql = text(
+                            f"""
+                            UPDATE subscriptions
+                            SET
+                                is_active = CASE id {' '.join(case_active)} ELSE is_active END,
+                                latency_ms = CASE id {' '.join(case_latency)} ELSE latency_ms END,
+                                speed_mbps = CASE id {' '.join(case_speed)} ELSE speed_mbps END,
+                                ai_available = CASE id {' '.join(case_ai)} ELSE ai_available END,
+                                no_ads = CASE id {' '.join(case_no_ads)} ELSE no_ads END,
+                                death_count = CASE id {' '.join(case_death)} ELSE death_count END,
+                                last_checked_at = CASE id {' '.join(case_checked_at)} ELSE last_checked_at END
+                            WHERE id IN ({','.join(map(str, ids))})
+                            """
+                        )
+                        await session.execute(sql)
+
                     await session.commit()
                     _invalidate_cache("subscription")
                     _invalidate_cache("all_keys_set")
@@ -695,29 +714,31 @@ class SubRepo:
             return
 
         try:
-            updates.sort(key=lambda x: x["id"])
+            sorted_updates = sorted(updates, key=lambda x: int(x["id"]))
 
             async with async_session_factory() as session:
-                case_streak = []
-                ids = []
-
-                for upd in updates:
-                    sub_id = upd["id"]
-                    ids.append(sub_id)
-                    is_alive = upd.get("is_active", upd.get("is_alive", False))
-                    if is_alive:
-                        case_streak.append(f"WHEN {sub_id} THEN stability_streak + 1")
-                    else:
-                        case_streak.append(f"WHEN {sub_id} THEN 0")
-
-                sql = text(f"""
-                    UPDATE subscriptions
-                    SET stability_streak = CASE id {" ".join(case_streak)} END
-                    WHERE id IN ({",".join(map(str, ids))})
-                """)
-
                 try:
-                    await session.execute(sql)
+                    for offset in range(0, len(sorted_updates), _BATCH_CHUNK_SIZE):
+                        chunk = sorted_updates[offset : offset + _BATCH_CHUNK_SIZE]
+                        case_streak = []
+                        ids = []
+
+                        for upd in chunk:
+                            sub_id = int(upd["id"])
+                            ids.append(sub_id)
+                            is_alive = upd.get("is_active", upd.get("is_alive", False))
+                            if is_alive:
+                                case_streak.append(f"WHEN {sub_id} THEN stability_streak + 1")
+                            else:
+                                case_streak.append(f"WHEN {sub_id} THEN 0")
+
+                        sql = text(f"""
+                            UPDATE subscriptions
+                            SET stability_streak = CASE id {" ".join(case_streak)} END
+                            WHERE id IN ({",".join(map(str, ids))})
+                        """)
+                        await session.execute(sql)
+
                     await session.commit()
                 except Exception as e:
                     logger.error(f"Batch update stability failed: {e}")
@@ -770,6 +791,9 @@ class SubRepo:
                 stmt = delete(Subscription).where(Subscription.id == sub_id)
                 await session.execute(stmt)
                 await session.commit()
+                _invalidate_cache("subscription")
+                _invalidate_cache("all_keys_set")
+                _invalidate_cache("regions_")
         except Exception as e:
             logger.error(f"delete_sub error: {e}")
 
@@ -897,7 +921,12 @@ class SubRepo:
                 stmt = delete(Subscription).where(Subscription.death_count >= max_deaths)
                 result = await session.execute(stmt)
                 await session.commit()
-                return result.rowcount or 0
+                deleted = result.rowcount or 0
+                if deleted > 0:
+                    _invalidate_cache("subscription")
+                    _invalidate_cache("all_keys_set")
+                    _invalidate_cache("regions_")
+                return deleted
         except Exception as e:
             logger.error(f"cleanup_dead_subs error: {e}")
             return 0
@@ -944,6 +973,9 @@ class SubRepo:
                 )
                 await session.execute(del_stmt)
                 await session.commit()
+                _invalidate_cache("subscription")
+                _invalidate_cache("all_keys_set")
+                _invalidate_cache("regions_")
                 return len(subs)
         except Exception as e:
             logger.error(f"move_unknown_to_blacklist error: {e}")
@@ -956,6 +988,9 @@ class SubRepo:
                 stmt = delete(Subscription).where(Subscription.region == region)
                 await session.execute(stmt)
                 await session.commit()
+                _invalidate_cache("subscription")
+                _invalidate_cache("all_keys_set")
+                _invalidate_cache("regions_")
         except Exception as e:
             logger.error(f"delete_subs_by_region error: {e}")
 
@@ -970,6 +1005,7 @@ class SubRepo:
                 )
                 await session.execute(stmt)
                 await session.commit()
+                _invalidate_cache("regions_")
         except Exception as e:
             logger.error(f"toggle_active error: {e}")
 
@@ -1087,16 +1123,24 @@ class SubRepo:
             return False
 
         try:
-            is_banned = await BlacklistRepo.is_blacklisted(vless_key)
-            if is_banned:
-                return False
-
             if not region or region.strip() == "":
                 region = "🌍 Unk"
 
             async with async_session_factory() as session:
+                is_banned = await session.scalar(
+                    select(BlacklistedItem.id).where(
+                        func.md5(BlacklistedItem.vless_key) == func.md5(vless_key),
+                        BlacklistedItem.vless_key == vless_key,
+                    )
+                )
+                if is_banned is not None:
+                    return False
+
                 existing = await session.scalar(
-                    select(Subscription.id).where(Subscription.vless_key == vless_key)
+                    select(Subscription.id).where(
+                        func.md5(Subscription.vless_key) == func.md5(vless_key),
+                        Subscription.vless_key == vless_key,
+                    )
                 )
                 if existing:
                     return False

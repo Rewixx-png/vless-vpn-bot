@@ -5,18 +5,20 @@ import time
 
 import aiohttp
 
-from utils.parser import LinkParser
+from config import config
+from settings import CHECKER_SETTINGS
 from utils.checker.api import CheckerAPI
 from utils.checker.geo_ip import GeoIP
 from utils.checker.proxy_pool import ProxyPool, UpstreamProxy
-from config import config
+from utils.checker.singbox_executor import _parse_hy2, _parse_tuic
+from utils.parser import LinkParser
 
 
 class VlessChecker:
     TCP_TIMEOUT_SEC = max(1.0, min(float(config.CONNECTIVITY_TIMEOUT), 10.0))
-    TCP_JITTER_SAMPLES = 4
-    TCP_JITTER_PAUSE_SEC = 0.06
-    TCP_PROXY_CACHE_TTL_SEC = 25.0
+    TCP_JITTER_SAMPLES = int(CHECKER_SETTINGS.get("tcp_jitter_samples", 4))
+    TCP_JITTER_PAUSE_SEC = float(CHECKER_SETTINGS.get("tcp_jitter_pause_sec", 0.06))
+    TCP_PROXY_CACHE_TTL_SEC = float(CHECKER_SETTINGS.get("tcp_proxy_cache_ttl_sec", 25.0))
 
     _cached_tcp_proxy: UpstreamProxy | None = None
     _cached_tcp_proxy_at: float = 0.0
@@ -34,6 +36,13 @@ class VlessChecker:
 
     @staticmethod
     def parse_config(config_url: str):
+        scheme = config_url.split("://", 1)[0].lower() if "://" in config_url else "vless"
+        if scheme == "trojan":
+            return LinkParser.parse_trojan(config_url)
+        if scheme in ("hy2", "hysteria2"):
+            return _parse_hy2(config_url)
+        if scheme == "tuic":
+            return _parse_tuic(config_url)
         return LinkParser.parse_vless(config_url)
 
     @staticmethod
@@ -307,7 +316,7 @@ class VlessChecker:
     ) -> tuple[bool, int, str]:
         safe_samples = max(3, int(samples or cls.TCP_JITTER_SAMPLES))
         safe_timeout = float(timeout or min(2.5, cls.TCP_TIMEOUT_SEC))
-        use_ru_proxy = bool(getattr(config, "CHECKER_USE_RU_PROXY_CHAIN", True))
+        use_ru_proxy = bool(getattr(config, "CHECKER_USE_RU_PROXY_CHAIN", False))
 
         probe_proxy = None
         if use_ru_proxy:
@@ -352,7 +361,7 @@ class VlessChecker:
         skip_speed: bool = False,
     ) -> tuple[bool, str, int, float, bool, bool, str, str]:
         checker_timeout = float(config.CHECKER_TIMEOUT)
-        if bool(getattr(config, "CHECKER_USE_RU_PROXY_CHAIN", True)):
+        if bool(getattr(config, "CHECKER_USE_RU_PROXY_CHAIN", False)):
             checker_timeout = max(checker_timeout, 35.0)
 
         try:
@@ -446,12 +455,9 @@ class VlessChecker:
         skip_speed: bool = False,
     ) -> tuple[bool, str, int, float, bool, bool, str, str]:
         _ = strict_speed
-        use_ru_proxy = bool(getattr(config, "CHECKER_USE_RU_PROXY_CHAIN", True))
-        scheme = config_url.split("://")[0].lower() if "://" in config_url else "vless"
-        if scheme == "trojan":
-            parsed = LinkParser.parse_trojan(config_url)
-        else:
-            parsed = LinkParser.parse_vless(config_url)
+        use_ru_proxy = bool(getattr(config, "CHECKER_USE_RU_PROXY_CHAIN", False))
+        scheme = config_url.split("://", 1)[0].lower() if "://" in config_url else "vless"
+        parsed = VlessChecker.parse_config(config_url)
         if not parsed:
             return (
                 False,
@@ -478,10 +484,39 @@ class VlessChecker:
                 config_url,
             )
 
-        probe_proxy = None
-        if use_ru_proxy:
-            probe_proxy, proxy_err = await VlessChecker._acquire_tcp_probe_proxy()
-            if not probe_proxy:
+        latency = 9999
+        # QUIC-based protocols (Hysteria2 / TUIC) use UDP, so skip TCP pre-check.
+        if scheme not in ("hy2", "hysteria2", "tuic"):
+            probe_proxy = None
+            if use_ru_proxy:
+                probe_proxy, proxy_err = await VlessChecker._acquire_tcp_probe_proxy()
+                if not probe_proxy:
+                    return (
+                        False,
+                        "🌍 UNK",
+                        9999,
+                        0.0,
+                        False,
+                        False,
+                        proxy_err,
+                        config_url,
+                    )
+
+            if probe_proxy is not None:
+                is_alive, latency, err_text = await VlessChecker._check_tcp_via_proxy(
+                    host=host,
+                    port=port,
+                    timeout=VlessChecker.TCP_TIMEOUT_SEC,
+                    proxy=probe_proxy,
+                )
+            else:
+                is_alive, latency, err_text = await VlessChecker._check_tcp(
+                    host=host,
+                    port=port,
+                    timeout=VlessChecker.TCP_TIMEOUT_SEC,
+                )
+
+            if not is_alive:
                 return (
                     False,
                     "🌍 UNK",
@@ -489,35 +524,9 @@ class VlessChecker:
                     0.0,
                     False,
                     False,
-                    proxy_err,
+                    err_text,
                     config_url,
                 )
-
-        if probe_proxy is not None:
-            is_alive, latency, err_text = await VlessChecker._check_tcp_via_proxy(
-                host=host,
-                port=port,
-                timeout=VlessChecker.TCP_TIMEOUT_SEC,
-                proxy=probe_proxy,
-            )
-        else:
-            is_alive, latency, err_text = await VlessChecker._check_tcp(
-                host=host,
-                port=port,
-                timeout=VlessChecker.TCP_TIMEOUT_SEC,
-            )
-
-        if not is_alive:
-            return (
-                False,
-                "🌍 UNK",
-                9999,
-                0.0,
-                False,
-                False,
-                err_text,
-                config_url,
-            )
 
         (
             via_checker_ok,

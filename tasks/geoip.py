@@ -1,6 +1,7 @@
 from typing import Dict, Any
 
 from celery_app import app
+from settings import DATABASE_SETTINGS
 from tasks.base import OptimizedTask, setup_log_rotation, setup_loop_exception_handler_async, logger
 from utils.checker.geo_ip import GeoIP
 from database.repo import SubRepo
@@ -53,7 +54,7 @@ async def _resolve_unk_regions() -> int:
         if not db_updates:
             return 0
 
-        chunk_size = 500
+        chunk_size = int(DATABASE_SETTINGS.get("batch_chunk_size", 250))
         for i in range(0, len(db_updates), chunk_size):
             await SubRepo.batch_update_regions(db_updates[i : i + chunk_size])
 

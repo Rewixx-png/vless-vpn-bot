@@ -1,32 +1,17 @@
-import os
-import sys
 import logging
+import os
 import warnings
-import asyncio
-from celery import Celery, signals, Task
-from celery.exceptions import SecurityWarning
-from kombu import Queue, Exchange
-from config import config
 
-try:
-    from settings import WORKER_SETTINGS, BEAT_SCHEDULE
-except ImportError:
-    WORKER_SETTINGS = {
-        "concurrency": 8,
-        "max_tasks_per_child": 50,
-        "prefetch_multiplier": 2,
-    }
-    BEAT_SCHEDULE = {"collector_interval": 3600}
+from celery import Celery, signals
+from celery.exceptions import SecurityWarning
+from kombu import Exchange, Queue
+
+from config import config
+from settings import BEAT_SCHEDULE, WORKER_SETTINGS
+from utils.async_celery import AsyncTask, close_worker_event_loop
 
 warnings.simplefilter("ignore", SecurityWarning)
 os.environ.setdefault("C_FORCE_ROOT", "1")
-
-
-class AsyncTask(Task):
-    def __call__(self, *args, **kwargs):
-        if asyncio.iscoroutinefunction(self.run):
-            return asyncio.run(self.run(*args, **kwargs))
-        return self.run(*args, **kwargs)
 
 
 app = Celery(
@@ -55,54 +40,55 @@ app.conf.task_routes = {
 }
 
 app.conf.beat_schedule = {
-    "run-collector-every-30-minutes": {
+    "run-collector-periodic": {
         "task": "tasks.run_collector_task",
-        "schedule": float(BEAT_SCHEDULE.get("collector_interval", 3600.0)),
+        "schedule": float(BEAT_SCHEDULE.get("collector_interval", 1800.0)),
     },
-    "check-stability-every-30-minutes": {
+    "check-stability-periodic": {
         "task": "tasks.check_stability_task",
         "schedule": float(BEAT_SCHEDULE.get("stability_interval", 3600.0)),
     },
     "update-geoip-biweekly": {
         "task": "tasks.update_geoip_task",
-        "schedule": 1209600.0,
+        "schedule": float(BEAT_SCHEDULE.get("geoip_update_interval", 1209600.0)),
     },
     "resolve-unk-regions-daily": {
         "task": "tasks.resolve_unk_regions_task",
-        "schedule": 86400.0,
+        "schedule": float(BEAT_SCHEDULE.get("resolve_unk_interval", 86400.0)),
     },
     "backup-db-daily": {
         "task": "tasks.run_backup_snapshot_task",
-        "schedule": 86400.0,
+        "schedule": float(BEAT_SCHEDULE.get("backup_interval", 86400.0)),
     },
     "update-tg-proxy-hourly": {
         "task": "tasks.update_tg_proxy_task",
         "schedule": float(BEAT_SCHEDULE.get("tg_proxy_interval", 3600.0)),
     },
-    "probe-blocked-users-hourly": {
+    "probe-blocked-users-periodic": {
         "task": "tasks.probe_blocked_users_task",
-        "schedule": float(BEAT_SCHEDULE.get("user_probe_interval", 3600.0)),
+        "schedule": float(BEAT_SCHEDULE.get("user_probe_interval", 21600.0)),
     },
 }
 
 app.conf.update(
-    timezone="Europe/Moscow",
+    timezone=str(WORKER_SETTINGS.get("timezone", "Europe/Moscow")),
     enable_utc=True,
-    worker_concurrency=WORKER_SETTINGS.get("concurrency", 8),
-    worker_prefetch_multiplier=WORKER_SETTINGS.get("prefetch_multiplier", 2),
-    worker_max_tasks_per_child=WORKER_SETTINGS.get("max_tasks_per_child", 50),
-    worker_max_memory_per_child=150000,
+    worker_concurrency=int(WORKER_SETTINGS.get("concurrency", 1)),
+    worker_prefetch_multiplier=int(WORKER_SETTINGS.get("prefetch_multiplier", 1)),
+    worker_max_tasks_per_child=int(WORKER_SETTINGS.get("max_tasks_per_child", 20)),
+    worker_max_memory_per_child=int(WORKER_SETTINGS.get("max_memory_per_child_kb", 180000)),
     task_serializer="json",
     accept_content=["json"],
     result_serializer="json",
+    result_expires=3600,
     worker_redirect_stdouts=False,
     broker_connection_retry_on_startup=True,
     task_default_queue="low_priority",
     task_acks_late=True,
     task_reject_on_worker_lost=True,
     worker_pool_restarts=True,
-    task_time_limit=300,
-    task_soft_time_limit=240,
+    task_time_limit=int(WORKER_SETTINGS.get("task_time_limit", 300)),
+    task_soft_time_limit=int(WORKER_SETTINGS.get("task_soft_time_limit", 240)),
 )
 
 
@@ -111,6 +97,11 @@ def setup_loggers(logger, *args, **kwargs):
     noisy = ["celery", "kombu", "asyncio", "aiogram", "aiohttp"]
     for name in noisy:
         logging.getLogger(name).setLevel(logging.WARNING)
+
+
+@signals.worker_process_shutdown.connect
+def on_worker_process_shutdown(*args, **kwargs):
+    close_worker_event_loop()
 
 
 if __name__ == "__main__":

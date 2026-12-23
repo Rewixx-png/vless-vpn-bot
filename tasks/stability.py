@@ -1,94 +1,36 @@
 import asyncio
-import uuid
-from typing import Dict, Any, cast
-
-import redis.asyncio as redis
+import gc
+from typing import Any, Dict, cast
 
 from celery_app import app
+from config import config, make_bot
+from database.repo import StatsRepo, SubRepo, SystemRepo
+from settings import CHECKER_SETTINGS, STABILITY_SETTINGS, SUBSCRIPTION_SETTINGS
 from tasks.base import (
     OptimizedTask,
+    logger,
     setup_log_rotation,
     setup_loop_exception_handler_async,
-    logger,
 )
-from database.repo import SubRepo, StatsRepo, SystemRepo
-from utils.checker import VlessChecker
 from utils.batch_processor import SmartBatchProcessor
-from utils.state import BotState
-from utils.smart_alerts import SmartAlerts
+from utils.checker import VlessChecker
+from utils.redis_lock import acquire_redis_lock, is_redis_lock_active, release_redis_lock
 from utils.reporter import Reporter
-from config import config, make_bot
+from utils.smart_alerts import SmartAlerts
+from utils.state import BotState
 
 
 STABILITY_LOCK_KEY = "lock:tasks:check_stability"
-STABILITY_LOCK_TTL_SEC = 3900
+STABILITY_LOCK_TTL_SEC = int(STABILITY_SETTINGS.get("lock_ttl_sec", 3900))
 COLLECTOR_LOCK_KEY = "lock:tasks:collector"
-COLLECTOR_WAIT_MAX_SEC = 300
-STABILITY_MIN_WORKERS = 10
-STABILITY_MAX_WORKERS = 50
-STABILITY_MAX_JITTER_MS = 80
-STABILITY_MIN_SPEED_MBPS = 2.0
-
-
-async def _acquire_stability_lock() -> tuple[redis.Redis | None, str | None]:
-    client = None
-    try:
-        client = redis.from_url(config.REDIS_URL, decode_responses=True)
-        token = uuid.uuid4().hex
-        acquired = await client.set(
-            STABILITY_LOCK_KEY,
-            token,
-            ex=STABILITY_LOCK_TTL_SEC,
-            nx=True,
-        )
-        if acquired:
-            return client, token
-    except Exception as e:
-        logger.warning(f"_acquire_stability_lock error: {e}")
-
-    if client is not None:
-        try:
-            await client.close()
-        except Exception as e:
-            logger.warning(f"_acquire_stability_lock close error: {e}")
-    return None, None
-
-
-async def _release_stability_lock(client: redis.Redis | None, token: str | None) -> None:
-    if client is None or token is None:
-        return
-
-    try:
-        await cast(Any, client).eval(
-            "if redis.call('get', KEYS[1]) == ARGV[1] then "
-            "return redis.call('del', KEYS[1]) else return 0 end",
-            1,
-            STABILITY_LOCK_KEY,
-            token,
-        )
-    except Exception as e:
-        logger.warning(f"_release_stability_lock error: {e}")
-    finally:
-        try:
-            await client.close()
-        except Exception as e:
-            logger.warning(f"_release_stability_lock close error: {e}")
-
-
-async def _is_collector_running() -> bool:
-    client = None
-    try:
-        client = redis.from_url(config.REDIS_URL, decode_responses=True)
-        value = await client.get(COLLECTOR_LOCK_KEY)
-        return bool(value)
-    except Exception:
-        return False
-    finally:
-        if client is not None:
-            try:
-                await client.close()
-            except Exception:
-                pass
+COLLECTOR_WAIT_MAX_SEC = int(STABILITY_SETTINGS.get("collector_wait_max_sec", 300))
+STABILITY_MIN_WORKERS = int(STABILITY_SETTINGS.get("min_workers", 4))
+STABILITY_MAX_WORKERS = int(STABILITY_SETTINGS.get("max_workers", 16))
+STABILITY_SUBS_PER_WORKER = max(1, int(STABILITY_SETTINGS.get("subs_per_worker", 30)))
+STABILITY_MAX_JITTER_MS = int(STABILITY_SETTINGS.get("max_jitter_ms", 80))
+STABILITY_MIN_SPEED_MBPS = float(STABILITY_SETTINGS.get("min_speed_mbps", 2.0))
+DEFAULT_FALLBACK_SPEED = float(CHECKER_SETTINGS.get("default_fallback_speed_mbps", 30.0))
+PURGE_DEATH_COUNT = int(SUBSCRIPTION_SETTINGS.get("purge_death_count", 10))
 
 
 @app.task(
@@ -121,7 +63,10 @@ async def check_stability_task() -> Dict[str, Any]:
             )
             return {"status": "skipped", "reason": "admin_disabled"}
 
-        lock_client, lock_token = await _acquire_stability_lock()
+        lock_client, lock_token = await acquire_redis_lock(
+            STABILITY_LOCK_KEY,
+            STABILITY_LOCK_TTL_SEC,
+        )
         if lock_client is None:
             await Reporter.send_stability_log(
                 bot,
@@ -129,17 +74,17 @@ async def check_stability_task() -> Dict[str, Any]:
             )
             return {"status": "skipped", "reason": "already_running"}
 
-        if await _is_collector_running():
+        if await is_redis_lock_active(COLLECTOR_LOCK_KEY):
             await Reporter.send_stability_log(
                 bot,
                 "Stability full recheck is waiting for collector run to finish",
             )
             waited = 0
-            while waited < COLLECTOR_WAIT_MAX_SEC and await _is_collector_running():
+            while waited < COLLECTOR_WAIT_MAX_SEC and await is_redis_lock_active(COLLECTOR_LOCK_KEY):
                 await asyncio.sleep(10)
                 waited += 10
 
-            if await _is_collector_running():
+            if await is_redis_lock_active(COLLECTOR_LOCK_KEY):
                 await Reporter.send_stability_log(
                     bot,
                     "Collector is still running; stability full recheck proceeds in parallel",
@@ -152,7 +97,7 @@ async def check_stability_task() -> Dict[str, Any]:
 
         worker_cap = min(config.MAX_WORKERS, STABILITY_MAX_WORKERS)
         worker_floor = min(worker_cap, max(1, STABILITY_MIN_WORKERS))
-        auto_workers = max(1, len(subs) // 25)
+        auto_workers = max(1, len(subs) // STABILITY_SUBS_PER_WORKER)
         worker_count = max(worker_floor, min(worker_cap, auto_workers))
         processor = SmartBatchProcessor(worker_count=worker_count)
 
@@ -166,6 +111,9 @@ async def check_stability_task() -> Dict[str, Any]:
         def check_one(sub):
             async def _check():
                 try:
+                    scheme = sub.vless_key.split("://", 1)[0].lower() if "://" in sub.vless_key else ""
+                    is_quic = scheme in ("hy2", "hysteria2", "tuic")
+
                     (
                         is_alive,
                         _,
@@ -178,90 +126,45 @@ async def check_stability_task() -> Dict[str, Any]:
                     ) = await VlessChecker.process_subscription(
                         sub.vless_key,
                         strict_speed=False,
-                        skip_speed=sub.vless_key.split("://", 1)[0].lower() not in ("hy2", "hysteria2"),
+                        skip_speed=True,
                     )
 
                     err_text = str(err or "")
-                    is_standard_err = any(
-                        f"Factor {i}" in err_text for i in range(0, 7)
-                    )
+                    is_standard_err = any(f"Factor {i}" in err_text for i in range(0, 7))
 
-                    if not is_alive and (
-                        err_text.startswith("SYS_ERR") or not is_standard_err
-                    ):
-                        return (
-                            True,
-                            {
-                                "id": sub.id,
-                                "check_status": "sys_err",
-                            },
-                        )
+                    if not is_alive and (err_text.startswith("SYS_ERR") or not is_standard_err):
+                        return (True, {"id": sub.id, "check_status": "sys_err"})
 
                     if is_alive:
                         parsed = VlessChecker.parse_config(sub.vless_key)
                         if not parsed:
-                            return (
-                                True,
-                                {
-                                    "id": sub.id,
-                                    "check_status": "dead",
-                                },
+                            return (True, {"id": sub.id, "check_status": "dead"})
+
+                        if not is_quic:
+                            jitter_host = str(parsed.get("server", "") or "").strip()
+                            jitter_port = int(parsed.get("port", 0) or 0)
+                            if not jitter_host or jitter_port < 1 or jitter_port > 65535:
+                                return (True, {"id": sub.id, "check_status": "dead"})
+
+                            jitter_ok, jitter_ms, jitter_err = await VlessChecker.measure_tcp_jitter(
+                                host=jitter_host,
+                                port=jitter_port,
                             )
 
-                        jitter_host = str(parsed.get("server", "") or "").strip()
-                        jitter_port = int(parsed.get("port", 0) or 0)
-                        if not jitter_host or jitter_port < 1 or jitter_port > 65535:
-                            return (
-                                True,
-                                {
-                                    "id": sub.id,
-                                    "check_status": "dead",
-                                },
-                            )
+                            if not jitter_ok:
+                                if str(jitter_err or "").startswith("Factor 1"):
+                                    return (True, {"id": sub.id, "check_status": "dead"})
+                                return (True, {"id": sub.id, "check_status": "sys_err"})
 
-                        jitter_ok, jitter_ms, jitter_err = await VlessChecker.measure_tcp_jitter(
-                            host=jitter_host,
-                            port=jitter_port,
-                        )
-
-                        if not jitter_ok:
-                            if str(jitter_err or "").startswith("Factor 1"):
-                                return (
-                                    True,
-                                    {
-                                        "id": sub.id,
-                                        "check_status": "dead",
-                                    },
-                                )
-                            return (
-                                True,
-                                {
-                                    "id": sub.id,
-                                    "check_status": "sys_err",
-                                },
-                            )
-
-                        if int(jitter_ms) > STABILITY_MAX_JITTER_MS:
-                            return (
-                                True,
-                                {
-                                    "id": sub.id,
-                                    "check_status": "dead",
-                                },
-                            )
+                            if int(jitter_ms) > STABILITY_MAX_JITTER_MS:
+                                return (True, {"id": sub.id, "check_status": "dead"})
 
                         measured_speed = float(speed_mbps or 0.0)
                         if measured_speed <= 1.05:
-                            measured_speed = 30.0
+                            measured_speed = DEFAULT_FALLBACK_SPEED
 
                         if measured_speed < STABILITY_MIN_SPEED_MBPS:
-                            return (
-                                True,
-                                {
-                                    "id": sub.id,
-                                    "check_status": "dead",
-                                },
-                            )
+                            return (True, {"id": sub.id, "check_status": "dead"})
 
                         return (
                             True,
@@ -269,38 +172,26 @@ async def check_stability_task() -> Dict[str, Any]:
                                 "id": sub.id,
                                 "check_status": "alive",
                                 "is_alive": True,
-                                "latency": int(latency)
-                                if isinstance(latency, int)
-                                else 9999,
+                                "latency": int(latency) if isinstance(latency, int) else 9999,
                                 "speed_mbps": measured_speed,
                                 "ai": bool(ai_avail),
                                 "no_ads": bool(no_ads),
                             },
                         )
 
-                    return (
-                        True,
-                        {
-                            "id": sub.id,
-                            "check_status": "dead",
-                        },
-                    )
+                    return (True, {"id": sub.id, "check_status": "dead"})
                 except asyncio.CancelledError:
                     raise
                 except Exception:
-                    return (
-                        True,
-                        {
-                            "id": sub.id,
-                            "check_status": "sys_err",
-                        },
-                    )
+                    return (True, {"id": sub.id, "check_status": "sys_err"})
 
             return _check()
 
         try:
             batch_res = await processor.process(
-                items=subs, process_func=cast(Any, check_one), collect_results=True
+                items=subs,
+                process_func=cast(Any, check_one),
+                collect_results=True,
             )
 
             updates = [
@@ -346,7 +237,7 @@ async def check_stability_task() -> Dict[str, Any]:
                 if dead_ids:
                     removed_dead = await SubRepo.delete_subs_by_ids(dead_ids)
 
-                await SubRepo.cleanup_dead_subs(max_deaths=10)
+                await SubRepo.cleanup_dead_subs(max_deaths=PURGE_DEATH_COUNT)
 
             new_counts = await StatsRepo.get_regions_counts()
             await SmartAlerts.process_changes(old_counts, new_counts)
@@ -376,8 +267,9 @@ async def check_stability_task() -> Dict[str, Any]:
             await Reporter.send_stability_log(bot, f"Stability task failed: {e}")
             raise
     finally:
-        await _release_stability_lock(lock_client, lock_token)
+        await release_redis_lock(STABILITY_LOCK_KEY, lock_client, lock_token)
         try:
             await bot.session.close()
         except Exception:
             pass
+        gc.collect()

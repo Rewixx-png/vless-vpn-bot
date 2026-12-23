@@ -4,71 +4,50 @@
 
 ## Текущий профиль производительности
 
-### 1) Разделение сервисов
+### 1) Разделение сервисов и лимиты подпроцессов
 
-- Проверки прокси вынесены в `CheckerSVC`.
+- Проверки прокси вынесены в `CheckerSVC` (`utils/checker/service.py`).
 - Telegram-бот (`VPN_Bot`) не выполняет тяжелые сетевые проверки напрямую.
-- Фоновые операции работают через Celery (`VPN_Worker`, `VPN_Beat`).
+- Фоновые операции работают через Celery (`VPN_Worker`, `VPN_Worker_Low`, `VPN_Beat`).
+- В `CheckerSVC` работает семафор на параллельные `xray` (`CHECKER_SETTINGS["max_concurrent"]`) и `sing-box` (`CHECKER_SETTINGS["singbox_max_parallel"]`).
+- Для каждого подпроцесса `xray`/`sing-box` выставляются `GOMAXPROCS=1`, `GOMEMLIMIT=48MiB`, `GOGC=50`, чтобы Go-рантайм не раздувал RAM.
+- В `ecosystem.config.js` и `docker-compose.yml` включены `PYTHONOPTIMIZE=1`, `PYTHONDONTWRITEBYTECODE=1`, `MALLOC_ARENA_MAX=2`.
 
-### 2) Очереди и приоритеты
+### 2) Оптимизация памяти и CPU
 
-- `high_priority` - пользовательские и критичные операции.
-- `low_priority` - коллектор, стабильность, технические периодические задачи.
+- **Потоковая обработка источников в коллекторе**: `SubscriptionCollector` извлекает ссылки из каждого источника по отдельности (с лимитом `max_source_bytes`) и сразу освобождает исходный текст вместо склейки всех ответов в одну гигантскую строку в RAM.
+- **Без накопления результатов в памяти**: коллектор работает с `collect_results=False` в `CpuAdaptiveProcessor` и не хранит десятки тысяч промежуточных словарей.
+- **Один `aiohttp.ClientSession` на проверку**: `CheckerSVC` переиспользует одну SOCKS5-сессию на все этапы проверки одного конфига, а проверки AI и No-Ads идут параллельно.
+- **Честный `skip_speed=True`**: когда быстрый тест скорости не нужен (сборщик, stability), лишняя загрузка 5 MB через Cloudflare не запускается.
+- **Экономный пул PostgreSQL**: `DATABASE_SETTINGS["pool_size"] = 5` и `max_overflow = 5` на процесс вместо 30+20, плюс батч-апдейты режутся чанками по `batch_chunk_size` и используют индекс `md5(vless_key)`.
+- **Кэширование топиков в `Reporter`**: ID форум-топиков кэшируются в памяти без лишних запросов в БД на каждое действие.
+- **Умеренный Celery Beat**: коллектор по умолчанию раз в 30 минут (`1800s`), stability раз в час (`3600s`), `user_probe` раз в 6 часов (`21600s`).
 
-Такой split снижает влияние фоновой нагрузки на UX в боте.
+### 3) Единая точка настройки — `settings.py`
 
-### 3) Ограничения и таймауты
+Все операционные лимиты, таймауты, интервалы, списки источников и пороги вынесены в `settings.py`:
 
-- В checker и задачах используются таймауты сетевых операций.
-- Есть контроль памяти процесса бота (`MEMORY_LIMIT_MB`, монитор в `bot.py`).
-- В PM2 для процессов выставлен `max_memory_restart`.
-
-### 4) Периодические задачи
-
-В `celery_app.py` настроены интервалы:
-
-- collector - каждые 30 минут,
-- stability-check - каждые 30 минут,
-- geoip update - раз в 30 дней.
+- `FIXED_SOURCE_URLS` — список источников подписок.
+- `COLLECTOR_SETTINGS` — размер батча, воркеры, целевые CPU/RAM, лимит размера файла, джиттер, `allow_custom_sources`.
+- `CHECKER_SETTINGS` — семафоры `xray`/`sing-box`, пути к бинарникам, `GOMEMLIMIT`/`GOGC`, URL проверок, TTL кэшей.
+- `PROXY_POOL_SETTINGS` — параметры пула RU-прокси и лимиты кэша.
+- `GEOIP_SETTINGS` — URL и путь MMDB, лимиты параллельности.
+- `STABILITY_SETTINGS` и `RECHECK_SETTINGS` — лимиты воркеров, джиттер и пороги скорости.
+- `SUBSCRIPTION_SETTINGS` — пороги деактивации/удаления, TTL кэшей, параметры выдачи.
+- `TG_PROXY_SETTINGS` — источники и лимиты проверки Telegram-прокси (`include_socks5=False` по умолчанию).
+- `DATABASE_SETTINGS` — размер пула соединений и чанков батч-обновлений.
+- `WORKER_SETTINGS` и `BEAT_SCHEDULE` — политика Celery и расписание периодических задач.
+- `BOT_SETTINGS` — троттлинг, дайджест, логирование действий, лимит частоты error-алертов.
+- `RU_PROXY_MONITOR_SETTINGS` — хост/порты и интервал мониторинга туннеля.
 
 ## Практический тюнинг
 
-### A) Если медленно отвечают пользовательские команды
-
-- Убедитесь, что `CheckerSVC` жив и отвечает.
-- Проверьте загрузку CPU/Memory (`htop`).
-- Уменьшите фоновые нагрузки (worker concurrency, batch size).
-
-### B) Если воркер захлебывается задачами
-
-- Увеличьте число worker-процессов или concurrency постепенно.
-- Следите за Redis latency и объемом очередей.
-- Проверьте `worker_prefetch_multiplier` и `max_tasks_per_child`.
-
-### C) Если высокое потребление памяти
-
-- Понизьте concurrency.
-- Укоротите batch size в сборщике.
-- Убедитесь, что перезапуск по памяти в PM2 не отключен.
-
-## Точки настройки
-
-- `settings.py` - базовые лимиты collector/checker/worker.
-- `config.py` - runtime-параметры и таймауты.
-- `celery_app.py` - очереди, маршрутизация и execution policy.
-- `ecosystem.config.js` - лимиты памяти и поведение процессов PM2.
+- **Слабый VPS (1–2 vCPU / 1–2 GB RAM):** уменьшите `CHECKER_SETTINGS["max_concurrent"]` до `8–10`, `COLLECTOR_SETTINGS["max_workers"]` до `12–16` и `COLLECTOR_SETTINGS["max_links_per_batch"]` до `5000`.
+- **Мощный сервер (4+ vCPU / 4+ GB RAM):** можно поднять `CHECKER_SETTINGS["max_concurrent"]` до `24–32` и `COLLECTOR_SETTINGS["max_workers"]` до `32–48`.
 
 ## Минимальный чек после изменения тюнинга
 
 ```bash
-pm2 restart CheckerSVC
-pm2 restart VPN_Worker
-pm2 restart VPN_Beat
-pm2 restart VPN_Bot
+pm2 restart ecosystem.config.js --update-env
 pm2 list
 ```
-
-Потом проверьте:
-
-- логи `VPN_Worker` и `VPN_Bot` без лавины ошибок/таймаутов
-- выдачу подписки `GET /sub?id=<TELEGRAM_ID>`

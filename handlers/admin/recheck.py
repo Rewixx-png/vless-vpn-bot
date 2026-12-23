@@ -53,7 +53,9 @@ async def show_recheck_menu(callback: CallbackQuery, state: FSMContext):
         dead_count = stats["dead"]
         unknown_region = stats["unknown_region"]
         maint_mode = await BotState.is_maintenance()
-        is_running, active_ids, reserved_ids = _get_recheck_runtime_status()
+        is_running, active_ids, reserved_ids = await asyncio.to_thread(
+            _get_recheck_runtime_status
+        )
         runtime_id = active_ids[0] if active_ids else (reserved_ids[0] if reserved_ids else "—")
 
         text = f"""<blockquote>📡 <b>Панель управления проверкой</b>
@@ -97,7 +99,9 @@ async def stop_active_recheck(callback: CallbackQuery, state: FSMContext):
     if not callback.bot or not callback.from_user:
         return
     try:
-        is_running, active_ids, reserved_ids = _get_recheck_runtime_status()
+        is_running, active_ids, reserved_ids = await asyncio.to_thread(
+            _get_recheck_runtime_status
+        )
         if not is_running:
             await BotState.set_maintenance(False)
             await callback.answer("ℹ️ Активных recheck-задач нет", show_alert=True)
@@ -172,7 +176,9 @@ async def run_recheck(callback: CallbackQuery, state: FSMContext):
     mode_text, mode_desc = mode_info
 
     if await BotState.is_maintenance():
-        is_running, active_ids, reserved_ids = _get_recheck_runtime_status()
+        is_running, active_ids, reserved_ids = await asyncio.to_thread(
+            _get_recheck_runtime_status
+        )
         if not is_running:
             await BotState.set_maintenance(False)
             await Reporter.send_admin_action(

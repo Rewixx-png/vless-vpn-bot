@@ -1,88 +1,101 @@
+const path = require("path");
+
+const ROOT_DIR = path.resolve(__dirname);
+const PYTHON_BIN = process.env.PYTHON_BIN || path.join(ROOT_DIR, ".venv", "bin", "python3");
+const LOGS_DIR = path.join(ROOT_DIR, "logs");
+
+const BASE_ENV = {
+  PYTHONOPTIMIZE: "1",
+  PYTHONDONTWRITEBYTECODE: "1",
+  MALLOC_ARENA_MAX: "2",
+};
+
 module.exports = {
-  apps:[
+  apps: [
     {
       name: "CheckerSVC",
-      cwd: "/root/Projects/vless-vpn-bot",
-      script: "/root/Projects/vless-vpn-bot/.venv/bin/python3",
+      cwd: ROOT_DIR,
+      script: PYTHON_BIN,
       args: "utils/checker/service.py",
       interpreter: "none",
       instances: 1,
       autorestart: true,
       watch: false,
-      out_file: "/root/Projects/vless-vpn-bot/logs/checker.out.log",
-      error_file: "/root/Projects/vless-vpn-bot/logs/checker.err.log",
+      out_file: path.join(LOGS_DIR, "checker.out.log"),
+      error_file: path.join(LOGS_DIR, "checker.err.log"),
       log_date_format: "YYYY-MM-DD HH:mm:ss",
-      max_memory_restart: "1G",
+      max_memory_restart: "512M",
       kill_timeout: 5000,
       wait_ready: true,
-      listen_timeout: 10000
+      listen_timeout: 10000,
+      env: BASE_ENV,
     },
     {
       name: "VPN_Worker",
-      cwd: "/root/Projects/vless-vpn-bot",
-      script: "/root/Projects/vless-vpn-bot/.venv/bin/python3",
+      cwd: ROOT_DIR,
+      script: PYTHON_BIN,
       args: "-m celery -A celery_app worker -n worker_high@%h -Q high_priority -c 1 --prefetch-multiplier=1",
       interpreter: "none",
       instances: 1,
       autorestart: true,
       watch: false,
-      out_file: "/root/Projects/vless-vpn-bot/logs/worker_high.out.log",
-      error_file: "/root/Projects/vless-vpn-bot/logs/worker_high.err.log",
+      out_file: path.join(LOGS_DIR, "worker_high.out.log"),
+      error_file: path.join(LOGS_DIR, "worker_high.err.log"),
       log_date_format: "YYYY-MM-DD HH:mm:ss",
-      max_memory_restart: "500M",
+      max_memory_restart: "300M",
       kill_timeout: 10000,
-      wait_ready: true
+      wait_ready: true,
+      env: BASE_ENV,
     },
     {
       name: "VPN_Worker_Low",
-      cwd: "/root/Projects/vless-vpn-bot",
-      script: "/root/Projects/vless-vpn-bot/.venv/bin/python3",
+      cwd: ROOT_DIR,
+      script: PYTHON_BIN,
       args: "-m celery -A celery_app worker -n worker_low@%h -Q low_priority -c 1 --prefetch-multiplier=1",
       interpreter: "none",
       instances: 1,
       autorestart: true,
       watch: false,
-      out_file: "/root/Projects/vless-vpn-bot/logs/worker_low.out.log",
-      error_file: "/root/Projects/vless-vpn-bot/logs/worker_low.err.log",
+      out_file: path.join(LOGS_DIR, "worker_low.out.log"),
+      error_file: path.join(LOGS_DIR, "worker_low.err.log"),
       log_date_format: "YYYY-MM-DD HH:mm:ss",
-      max_memory_restart: "500M",
+      max_memory_restart: "350M",
       kill_timeout: 10000,
-      wait_ready: true
+      wait_ready: true,
+      env: BASE_ENV,
     },
     {
       name: "VPN_Beat",
-      cwd: "/root/Projects/vless-vpn-bot",
-      script: "/root/Projects/vless-vpn-bot/.venv/bin/python3",
+      cwd: ROOT_DIR,
+      script: PYTHON_BIN,
       args: "-m celery -A celery_app beat",
       interpreter: "none",
       instances: 1,
       autorestart: true,
       watch: false,
-      out_file: "/root/Projects/vless-vpn-bot/logs/beat.out.log",
-      error_file: "/root/Projects/vless-vpn-bot/logs/beat.err.log",
+      out_file: path.join(LOGS_DIR, "beat.out.log"),
+      error_file: path.join(LOGS_DIR, "beat.err.log"),
       log_date_format: "YYYY-MM-DD HH:mm:ss",
-      max_memory_restart: "256M",
-      kill_timeout: 5000
+      max_memory_restart: "160M",
+      kill_timeout: 5000,
+      env: BASE_ENV,
     },
     {
       name: "VPN_Bot",
-      cwd: "/root/Projects/vless-vpn-bot",
+      cwd: ROOT_DIR,
       script: "bot.py",
-      interpreter: "/root/Projects/vless-vpn-bot/.venv/bin/python3",
+      interpreter: PYTHON_BIN,
       instances: 1,
       autorestart: true,
       watch: false,
-      out_file: "/root/Projects/vless-vpn-bot/logs/bot.out.log",
-      error_file: "/root/Projects/vless-vpn-bot/logs/bot.err.log",
+      out_file: path.join(LOGS_DIR, "bot.out.log"),
+      error_file: path.join(LOGS_DIR, "bot.err.log"),
       log_date_format: "YYYY-MM-DD HH:mm:ss",
-      max_memory_restart: "512M",
+      max_memory_restart: "350M",
       kill_timeout: 10000,
       wait_ready: true,
       listen_timeout: 10000,
-      env: {
-        PYTHONOPTIMIZE: "1",
-        PYTHONDONTWRITEBYTECODE: "1"
-      }
-    }
-  ]
+      env: BASE_ENV,
+    },
+  ],
 };

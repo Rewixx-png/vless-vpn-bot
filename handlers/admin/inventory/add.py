@@ -9,6 +9,7 @@ from aiogram.fsm.context import FSMContext
 
 from config import config
 from database.repo import SubRepo
+from settings import RECHECK_SETTINGS
 from utils.checker import VlessChecker
 from utils.protocols import ACTIVE_PROTOCOL_PATTERN
 from keyboards.admin import back_to_admin
@@ -95,10 +96,12 @@ async def process_batch(message: Message, state: FSMContext, bot: Bot):
     
     start_time = asyncio.get_event_loop().time()
     
+    max_jitter_ms = int(RECHECK_SETTINGS.get("manual_add_max_jitter_ms", 80))
+    min_speed_mbps = float(RECHECK_SETTINGS.get("manual_add_min_speed_mbps", 2.0))
     processor = SmartBatchProcessor(
-        worker_count=20,
+        worker_count=int(RECHECK_SETTINGS.get("manual_add_workers", 12)),
         progress_interval=3.0,
-        rate_limit=50
+        rate_limit=int(RECHECK_SETTINGS.get("manual_add_rate_limit", 30)),
     )
 
     async def process_link(link: str):
@@ -109,33 +112,36 @@ async def process_batch(message: Message, state: FSMContext, bot: Bot):
                 return (False, {"status": "failed", "error": "System Overload. Try again later."})
                 
             if is_alive:
-                parsed = VlessChecker.parse_config(updated_link if updated_link else link)
+                target_link = updated_link if updated_link else link
+                scheme = target_link.split("://", 1)[0].lower() if "://" in target_link else "vless"
+                parsed = VlessChecker.parse_config(target_link)
                 if not parsed:
                     return (False, {"status": "failed", "error": "Invalid config format"})
 
-                jitter_host = str(parsed.get("server", "") or "").strip()
-                jitter_port = int(parsed.get("port", 0) or 0)
-                if not jitter_host or jitter_port < 1 or jitter_port > 65535:
-                    return (False, {"status": "failed", "error": "Invalid host/port"})
+                if scheme not in ("hy2", "hysteria2", "tuic"):
+                    jitter_host = str(parsed.get("server", "") or "").strip()
+                    jitter_port = int(parsed.get("port", 0) or 0)
+                    if not jitter_host or jitter_port < 1 or jitter_port > 65535:
+                        return (False, {"status": "failed", "error": "Invalid host/port"})
 
-                jitter_ok, jitter_ms, _ = await VlessChecker.measure_tcp_jitter(
-                    host=jitter_host,
-                    port=jitter_port,
-                )
-
-                if not jitter_ok:
-                    return (False, {"status": "failed", "error": "Jitter check failed"})
-
-                if int(jitter_ms) > 20:
-                    return (
-                        False,
-                        {
-                            "status": "failed",
-                            "error": f"High jitter: {int(jitter_ms)}ms",
-                        },
+                    jitter_ok, jitter_ms, _ = await VlessChecker.measure_tcp_jitter(
+                        host=jitter_host,
+                        port=jitter_port,
                     )
 
-                if float(speed_mbps or 0.0) < 10.0:
+                    if not jitter_ok:
+                        return (False, {"status": "failed", "error": "Jitter check failed"})
+
+                    if int(jitter_ms) > max_jitter_ms:
+                        return (
+                            False,
+                            {
+                                "status": "failed",
+                                "error": f"High jitter: {int(jitter_ms)}ms",
+                            },
+                        )
+
+                if float(speed_mbps or 0.0) < min_speed_mbps:
                     return (
                         False,
                         {
@@ -145,7 +151,7 @@ async def process_batch(message: Message, state: FSMContext, bot: Bot):
                     )
 
                 added = await SubRepo.smart_add_subscription(
-                    vless_key=updated_link,
+                    vless_key=target_link,
                     region=region,
                     latency=latency,
                     speed_mbps=speed_mbps,

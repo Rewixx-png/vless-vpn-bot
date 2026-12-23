@@ -74,7 +74,7 @@ def _broadcast_editor_kb(has_buttons: bool = False) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="👥 Всем", callback_data="bc_send_all"),
         InlineKeyboardButton(text="✅ Активным", callback_data="bc_send_active"),
     )
-    kb.row(InlineKeyboardButton(text="❌ Отмена", callback_data="admin_menu"))
+    kb.row(InlineKeyboardButton(text="❌ Отмена", callback_data="admin_home"))
     return kb.as_markup()
 
 
@@ -82,7 +82,7 @@ def _confirm_kb(audience: str) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text="🚀 Подтвердить и отправить", callback_data=f"bc_confirm_{audience}")
     kb.button(text="✏️ Редактировать", callback_data="bc_back_edit")
-    kb.button(text="❌ Отмена", callback_data="admin_menu")
+    kb.button(text="❌ Отмена", callback_data="admin_home")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -135,7 +135,7 @@ async def ask_broadcast(callback: CallbackQuery, state: FSMContext):
         "<i>Просто отправь сообщение сюда ↓</i>"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="❌ Отмена", callback_data="admin_menu")
+        InlineKeyboardButton(text="❌ Отмена", callback_data="admin_home")
     ]])
     try:
         await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
@@ -315,8 +315,9 @@ async def show_preview(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     from_chat = data.get("bc_from_chat")
     message_id = data.get("bc_message_id")
-    assert from_chat is not None
-    assert message_id is not None
+    if from_chat is None or message_id is None:
+        await callback.answer("⚠️ Сессия рассылки устарела", show_alert=True)
+        return
     buttons: list[list[dict[str, Any]]] = data.get("bc_buttons", [])
     kb = _build_inline_kb(buttons)
 
@@ -383,8 +384,9 @@ async def do_broadcast(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     from_chat = data.get("bc_from_chat")
     message_id = data.get("bc_message_id")
-    assert from_chat is not None
-    assert message_id is not None
+    if from_chat is None or message_id is None:
+        await callback.answer("⚠️ Сессия рассылки устарела", show_alert=True)
+        return
     buttons: list[list[dict[str, Any]]] = data.get("bc_buttons", [])
     audience = data.get("bc_audience", "all")
     kb = _build_inline_kb(buttons)

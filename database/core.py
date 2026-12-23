@@ -1,44 +1,44 @@
 import logging
-import asyncio
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
-from sqlalchemy.orm import sessionmaker
 from sqlalchemy import text
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import sessionmaker
+
 from config import config
 from database.models import Base
+from settings import DATABASE_SETTINGS
 
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("Database")
 
 engine = create_async_engine(
-    config.DB_URL, 
+    config.DB_URL,
     echo=False,
-    pool_size=30,
-    max_overflow=20,
-    pool_timeout=30,
+    pool_size=int(DATABASE_SETTINGS.get("pool_size", 5)),
+    max_overflow=int(DATABASE_SETTINGS.get("max_overflow", 5)),
+    pool_timeout=int(DATABASE_SETTINGS.get("pool_timeout", 30)),
     pool_recycle=config.DB_POOL_RECYCLE,
     pool_pre_ping=True,
-    pool_use_lifo=True
+    pool_use_lifo=True,
 )
 
 async_session_factory = sessionmaker(
     engine, class_=AsyncSession, expire_on_commit=False
 )
 
+
 async def init_db():
     logger.info("⏳ Connecting to database...")
-    
+
     try:
         async with engine.begin() as conn:
             logger.info("🛠 Checking tables schema...")
             await conn.run_sync(Base.metadata.create_all)
-        
+
         logger.info("✅ Tables schema checked.")
 
         async with engine.begin() as conn:
             logger.info("🔄 Checking migrations...")
-            
-            migrations =[
+
+            migrations = [
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS country_filter TEXT DEFAULT NULL",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS subscription_limit INTEGER DEFAULT 0",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS tags_filter TEXT DEFAULT NULL",
@@ -67,7 +67,7 @@ async def init_db():
                     await conn.execute(text(sql))
                 except Exception as e:
                     if "duplicate column" not in str(e).lower() and "exists" not in str(e).lower():
-                         logger.warning(f"⚠️ Migration warning: {e}")
+                        logger.warning(f"⚠️ Migration warning: {e}")
 
             logger.info("✅ Migrations completed.")
 
@@ -115,7 +115,9 @@ async def init_db():
                         logger.warning(f"⚠️ MD5 index migration warning: {e}")
             logger.info("✅ MD5 index migrations completed.")
 
+        # CREATE INDEX CONCURRENTLY requires AUTOCOMMIT (cannot run inside a transaction block)
         async with engine.connect() as conn:
+            autocommit_conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
             logger.info("🔄 Checking concurrent index migrations...")
             concurrent_migrations = [
                 "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_subs_is_active ON subscriptions (is_active)",
@@ -127,7 +129,7 @@ async def init_db():
             ]
             for sql in concurrent_migrations:
                 try:
-                    await conn.execute(text(sql))
+                    await autocommit_conn.execute(text(sql))
                 except Exception as e:
                     if "exists" not in str(e).lower():
                         logger.warning(f"⚠️ Concurrent migration warning: {e}")
@@ -136,6 +138,7 @@ async def init_db():
     except Exception as e:
         logger.critical(f"❌ CRITICAL DATABASE ERROR: {e}")
         raise e
+
 
 async def get_session() -> AsyncSession:
     async with async_session_factory() as session:

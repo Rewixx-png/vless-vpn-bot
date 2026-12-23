@@ -9,24 +9,25 @@ import urllib.parse
 import aiohttp
 
 from database.repo import SystemRepo
+from settings import TG_PROXY_SETTINGS
 
 
 class TelegramProxyService:
-    SOURCE_URLS = [
-        "https://raw.githubusercontent.com/Argh94/Proxy-List/main/MTProto.txt",
-        "https://raw.githubusercontent.com/MustafaBaqer/VestraNet-Nodes/main/protocols/mtproto.txt",
-        "https://raw.githubusercontent.com/Surfboardv2ray/TGProto/main/proxies.txt",
-        "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt",
-    ]
+    INCLUDE_SOCKS5 = bool(TG_PROXY_SETTINGS.get("include_socks5", False))
+    SOURCE_URLS = list(TG_PROXY_SETTINGS.get("source_urls", [])) + (
+        list(TG_PROXY_SETTINGS.get("socks5_source_urls", []))
+        if bool(TG_PROXY_SETTINGS.get("include_socks5", False))
+        else []
+    )
     CACHE_KEY = "tg_proxy_cache"
-    CHECK_TIMEOUT = 2.5
-    CHECK_CONCURRENCY = 45
-    MAX_CHECK_LIMIT = 500
-    MAX_OUTPUT_PROXIES = 200
-    MAX_MERGED_CANDIDATES = 1500
-    MAX_ACCEPT_LATENCY_MS = 1800
-    SOCKS_TEST_HOST = "api.telegram.org"
-    SOCKS_TEST_PORT = 443
+    CHECK_TIMEOUT = float(TG_PROXY_SETTINGS.get("check_timeout", 2.5))
+    CHECK_CONCURRENCY = int(TG_PROXY_SETTINGS.get("check_concurrency", 20))
+    MAX_CHECK_LIMIT = int(TG_PROXY_SETTINGS.get("max_check_limit", 250))
+    MAX_OUTPUT_PROXIES = int(TG_PROXY_SETTINGS.get("max_output_proxies", 100))
+    MAX_MERGED_CANDIDATES = int(TG_PROXY_SETTINGS.get("max_merged_candidates", 800))
+    MAX_ACCEPT_LATENCY_MS = int(TG_PROXY_SETTINGS.get("max_accept_latency_ms", 1800))
+    SOCKS_TEST_HOST = str(TG_PROXY_SETTINGS.get("socks_test_host", "api.telegram.org"))
+    SOCKS_TEST_PORT = int(TG_PROXY_SETTINGS.get("socks_test_port", 443))
 
     _HEX_RE = re.compile(r"^[0-9a-f]+$")
     _BASE64_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{22,512}$")
@@ -270,7 +271,7 @@ class TelegramProxyService:
         try:
             conn = asyncio.open_connection(server, port)
             reader, writer = await asyncio.wait_for(conn, timeout=timeout)
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.12)
             if reader.at_eof():
                 writer.close()
                 try:
@@ -406,6 +407,8 @@ class TelegramProxyService:
             for line in raw_lines:
                 proxy = cls._normalize_proxy_line(line)
                 if not proxy:
+                    continue
+                if not cls.INCLUDE_SOCKS5 and str(proxy.get("kind", "")) != "mtproto":
                     continue
 
                 parsed_in_source += 1

@@ -5,12 +5,12 @@ from database.repo import SubRepo
 from keyboards.admin import confirm_delete_all_kb, confirm_delete_unknown_kb, confirm_delete_country_kb, regions_kb, back_to_admin
 from handlers.admin.utils import admin_edit_or_answer, safe_edit_message
 
-from handlers.admin.inventory.view import list_subs_in_region
+from handlers.admin.inventory.view import render_subs_in_region
 
 router = Router()
 
 @router.callback_query(F.data.startswith("sub_delete_"))
-async def delete_sub(callback: CallbackQuery):
+async def delete_sub(callback: CallbackQuery, state: FSMContext):
     if not callback.data:
         return
     sub_id = int(callback.data.split("sub_delete_")[1])
@@ -19,9 +19,7 @@ async def delete_sub(callback: CallbackQuery):
         region = sub.region
         await SubRepo.delete_sub(sub_id)
         await callback.answer("✅ Ключ удален")
-        
-        callback.data = f"manage_region_{region}"
-        await list_subs_in_region(callback)
+        await render_subs_in_region(callback, state, region, page=0)
 
 @router.callback_query(F.data == "admin_delete_all")
 async def ask_delete_all(callback: CallbackQuery, state: FSMContext):

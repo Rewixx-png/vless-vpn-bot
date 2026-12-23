@@ -99,6 +99,29 @@ class SingBoxGenerator:
                     proxy_tags.append(tag)
                     continue
 
+                if cfg.get("_protocol") == "tuic":
+                    name = (cfg.get("name") or f"TUIC-{cfg['server']}").strip()
+                    tag = SingBoxGenerator._unique_tag(name, seen_tags)
+                    outbound = {
+                        "type": "tuic",
+                        "tag": tag,
+                        "server": cfg["server"],
+                        "server_port": int(cfg["port"]),
+                        "uuid": cfg.get("uuid", ""),
+                        "password": cfg.get("password", ""),
+                        "congestion_control": cfg.get("congestion_control", "bbr"),
+                        "udp_relay_mode": cfg.get("udp_relay_mode", "native"),
+                        "tls": {
+                            "enabled": True,
+                            "server_name": cfg.get("sni") or cfg["server"],
+                            "insecure": bool(cfg.get("insecure", False)),
+                            "alpn": [cfg["alpn"]] if cfg.get("alpn") else ["h3"],
+                        },
+                    }
+                    outbounds.append(outbound)
+                    proxy_tags.append(tag)
+                    continue
+
                 if cfg.get("_protocol") == "trojan":
                     name = (cfg.get("name") or f"TROJAN-{cfg['server']}").strip()
                     tag = SingBoxGenerator._unique_tag(name, seen_tags)

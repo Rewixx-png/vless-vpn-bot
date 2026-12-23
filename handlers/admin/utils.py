@@ -25,13 +25,12 @@ async def safe_edit_message(message: Message | None, text: str, reply_markup: In
         
         try:
             await message.delete()
-        except:
+        except Exception:
             pass
-        
+
         try:
-            if isinstance(message, Message):
-                await message.delete()
-        except:
+            await message.answer(text, reply_markup=reply_markup, parse_mode=parse_mode)
+        except Exception:
             pass
     except Exception:
         pass

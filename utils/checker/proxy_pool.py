@@ -11,6 +11,7 @@ import aiohttp
 from aiohttp_socks import ProxyConnector
 
 from config import config
+from settings import PROXY_POOL_SETTINGS
 
 
 logger = logging.getLogger("CheckerProxyPool")
@@ -45,51 +46,53 @@ class UpstreamProxy:
 
 
 class ProxyPool:
-    SOURCE_URLS = (
-        ("http", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt"),
-        ("socks5", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt"),
-        ("socks5", "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/socks5.txt"),
-        ("socks5", "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt"),
-        (
-            "http",
-            "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&country=RU&protocol=http&proxy_format=ipport&format=text&timeout=4000",
-        ),
-        (
-            "socks5",
-            "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&country=RU&protocol=socks5&proxy_format=ipport&format=text&timeout=4000",
-        ),
-    )
+    SOURCE_URLS = tuple(PROXY_POOL_SETTINGS.get("source_urls", ()))
 
-    TARGET_COUNTRY_CODES = {"RU"}
-    GEONODE_COUNTRY_CODE = "RU"
-    GEONODE_PAGE_LIMIT = 150
-    GEONODE_PAGES = 8
+    TARGET_COUNTRY_CODES = set(PROXY_POOL_SETTINGS.get("target_country_codes", ("RU",)))
+    GEONODE_COUNTRY_CODE = str(PROXY_POOL_SETTINGS.get("geonode_country_code", "RU"))
+    GEONODE_PAGE_LIMIT = int(PROXY_POOL_SETTINGS.get("geonode_page_limit", 100))
+    GEONODE_PAGES = int(PROXY_POOL_SETTINGS.get("geonode_pages", 4))
     GEONODE_URL_TEMPLATE = (
         "https://proxylist.geonode.com/api/proxy-list"
         "?limit={limit}&page={page}&sort_by=lastChecked&sort_type=desc"
         "&country={country}&protocols=http%2Csocks5"
     )
 
-    GEO_CHECK_URL = "http://ip-api.com/json/?fields=status,countryCode,query"
-    HEALTH_CHECK_URLS = (
-        "http://ya.ru",
-        "http://cp.cloudflare.com/generate_204",
+    GEO_CHECK_URL = str(
+        PROXY_POOL_SETTINGS.get(
+            "geo_check_url",
+            "http://ip-api.com/json/?fields=status,countryCode,query",
+        )
+    )
+    HEALTH_CHECK_URLS = tuple(
+        PROXY_POOL_SETTINGS.get(
+            "health_check_urls",
+            ("http://ya.ru", "http://cp.cloudflare.com/generate_204"),
+        )
     )
 
-    REFRESH_INTERVAL_SEC = 300
-    CANDIDATE_FETCH_TIMEOUT = aiohttp.ClientTimeout(total=24.0, connect=10.0)
-    PROXY_VALIDATE_TIMEOUT = aiohttp.ClientTimeout(total=8.0, connect=4.0, sock_read=4.0)
+    REFRESH_INTERVAL_SEC = int(PROXY_POOL_SETTINGS.get("refresh_interval_sec", 600))
+    CANDIDATE_FETCH_TIMEOUT = aiohttp.ClientTimeout(
+        total=float(PROXY_POOL_SETTINGS.get("fetch_timeout", 20.0)),
+        connect=10.0,
+    )
+    PROXY_VALIDATE_TIMEOUT = aiohttp.ClientTimeout(
+        total=float(PROXY_POOL_SETTINGS.get("validate_timeout", 8.0)),
+        connect=4.0,
+        sock_read=4.0,
+    )
 
-    MAX_CANDIDATES_PER_SOURCE = 2200
-    MAX_VALIDATE_CANDIDATES = 900
-    VALIDATE_CONCURRENCY = 80
-    RUNTIME_HEALTH_CACHE_TTL = 20
-    GEO_CACHE_TTL = 1800
-    BAD_PROXY_COOLDOWN_SEC = 120
-    MAX_POOL_SIZE = 500
-    PAID_PROXIES_RELOAD_SEC = 60
+    MAX_CANDIDATES_PER_SOURCE = int(PROXY_POOL_SETTINGS.get("max_candidates_per_source", 800))
+    MAX_VALIDATE_CANDIDATES = int(PROXY_POOL_SETTINGS.get("max_validate_candidates", 300))
+    VALIDATE_CONCURRENCY = int(PROXY_POOL_SETTINGS.get("validate_concurrency", 25))
+    RUNTIME_HEALTH_CACHE_TTL = int(PROXY_POOL_SETTINGS.get("runtime_health_cache_ttl", 30))
+    GEO_CACHE_TTL = int(PROXY_POOL_SETTINGS.get("geo_cache_ttl", 1800))
+    BAD_PROXY_COOLDOWN_SEC = int(PROXY_POOL_SETTINGS.get("bad_proxy_cooldown_sec", 120))
+    MAX_POOL_SIZE = int(PROXY_POOL_SETTINGS.get("max_pool_size", 200))
+    MAX_CACHE_ENTRIES = int(PROXY_POOL_SETTINGS.get("max_cache_entries", 1000))
+    PAID_PROXIES_RELOAD_SEC = int(PROXY_POOL_SETTINGS.get("paid_proxies_reload_sec", 60))
 
-    _refresh_lock = asyncio.Lock()
+    _refresh_locks: dict[int, asyncio.Lock] = {}
     _proxies: list[UpstreamProxy] = []
     _last_refresh_at: float = 0.0
     _cursor: int = 0
@@ -99,6 +102,31 @@ class ProxyPool:
     _bad_until: dict[str, float] = {}
     _health_cache: dict[str, tuple[bool, float]] = {}
     _geo_cache: dict[str, tuple[bool, float]] = {}
+
+    @classmethod
+    def _get_refresh_lock(cls) -> asyncio.Lock:
+        loop_key = id(asyncio.get_running_loop())
+        lock = cls._refresh_locks.get(loop_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            cls._refresh_locks[loop_key] = lock
+        return lock
+
+    @classmethod
+    def _prune_caches(cls) -> None:
+        now = time.time()
+        if len(cls._bad_until) > cls.MAX_CACHE_ENTRIES:
+            cls._bad_until = {k: ts for k, ts in cls._bad_until.items() if ts > now}
+        if len(cls._health_cache) > cls.MAX_CACHE_ENTRIES:
+            cls._health_cache = {
+                k: v
+                for k, v in cls._health_cache.items()
+                if (now - v[1]) <= cls.RUNTIME_HEALTH_CACHE_TTL
+            }
+        if len(cls._geo_cache) > cls.MAX_CACHE_ENTRIES:
+            cls._geo_cache = {
+                k: v for k, v in cls._geo_cache.items() if (now - v[1]) <= cls.GEO_CACHE_TTL
+            }
 
     @staticmethod
     async def _quick_probe_paid_proxy(proxy: UpstreamProxy) -> tuple[bool, str]:
@@ -477,7 +505,7 @@ class ProxyPool:
         ):
             return len(cls._proxies)
 
-        async with cls._refresh_lock:
+        async with cls._get_refresh_lock():
             now = time.time()
             if (
                 not force
@@ -567,6 +595,7 @@ class ProxyPool:
         ttl = int(cooldown_sec or cls.BAD_PROXY_COOLDOWN_SEC)
         cls._bad_until[proxy.to_url()] = time.time() + max(20, ttl)
         cls._health_cache[proxy.to_url()] = (False, time.time())
+        cls._prune_caches()
 
     @classmethod
     async def probe_proxy(
@@ -645,13 +674,14 @@ class ProxyPool:
             return None, "SYS_ERR: RU Paid Proxy Unreachable"
 
         now = time.time()
+        refresh_lock = cls._get_refresh_lock()
         if not cls._proxies:
-            if cls._refresh_lock.locked():
+            if refresh_lock.locked():
                 return None, "SYS_ERR: RU Proxy Refresh In Progress"
             if (now - cls._last_refresh_at) >= cls.REFRESH_INTERVAL_SEC:
                 await cls.refresh(force=True)
         elif (now - cls._last_refresh_at) >= cls.REFRESH_INTERVAL_SEC:
-            if not cls._refresh_lock.locked():
+            if not refresh_lock.locked():
                 await cls.refresh(force=False)
 
         if not cls._proxies:
@@ -669,7 +699,7 @@ class ProxyPool:
 
             cls.mark_bad(candidate)
 
-        if not cls._refresh_lock.locked() and (time.time() - cls._last_refresh_at) >= 60:
+        if not refresh_lock.locked() and (time.time() - cls._last_refresh_at) >= 60:
             try:
                 asyncio.create_task(cls.refresh(force=True))
             except Exception:
