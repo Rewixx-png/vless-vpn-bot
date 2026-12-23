@@ -423,6 +423,117 @@ class CheckHostRuCheckerTests(unittest.IsolatedAsyncioTestCase):
         decoded = base64.b64decode(resp.text).decode("utf-8")
         self.assertTrue(decoded.startswith("vless://"))
 
+    def test_globalping_result_parser_distinguishes_tspu_tls_drop(self):
+        from utils.ru_check_host import CheckHostRuChecker
+
+        both_ok = {
+            "status": "finished",
+            "results": [
+                {
+                    "probe": {"network": "MTS", "city": "Rostov-on-Don"},
+                    "result": {"status": "finished", "statusCode": 400, "timings": {"tcp": 40, "tls": 55, "total": 110}},
+                },
+                {
+                    "probe": {"network": "Rostelecom", "city": "Kostroma"},
+                    "result": {"status": "finished", "statusCode": 400, "timings": {"tcp": 35, "tls": 45, "total": 95}},
+                },
+            ],
+        }
+        status, lat, err, probes, done = CheckHostRuChecker.parse_globalping_result(both_ok)
+        self.assertEqual(status, "vpn_alive")
+        self.assertEqual(lat, 80)
+        self.assertIsNone(err)
+        self.assertTrue(done)
+        self.assertEqual(probes, ["MTS", "Rostelecom"])
+
+        one_ok = {
+            "status": "finished",
+            "results": [
+                {
+                    "probe": {"network": "MTS", "city": "Novosibirsk"},
+                    "result": {"status": "failed", "timings": {"tcp": 60, "tls": None}, "rawOutput": "Request timed out during the TLS handshake."},
+                },
+                {
+                    "probe": {"network": "Rostelecom", "city": "Kostroma"},
+                    "result": {"status": "finished", "statusCode": 301, "timings": {"tcp": 50, "tls": 70, "total": 150}},
+                },
+            ],
+        }
+        status2, lat2, err2, _, done2 = CheckHostRuChecker.parse_globalping_result(one_ok)
+        self.assertEqual(status2, "tcp_alive")
+        self.assertEqual(lat2, 120)
+        self.assertIsNone(err2)
+        self.assertTrue(done2)
+
+        tspu_blocked = {
+            "status": "finished",
+            "results": [
+                {
+                    "probe": {"network": "MTS", "city": "Rostov-on-Don"},
+                    "result": {"status": "failed", "timings": {"tcp": 59, "tls": None}, "rawOutput": "Request timed out during the TLS handshake."},
+                },
+                {
+                    "probe": {"network": "Rostelecom", "city": "Ilanskiy"},
+                    "result": {"status": "failed", "timings": {"tcp": 106, "tls": None}, "rawOutput": "Request timed out during the TLS handshake."},
+                },
+            ],
+        }
+        status3, lat3, err3, _, done3 = CheckHostRuChecker.parse_globalping_result(tspu_blocked)
+        self.assertEqual(status3, "timeout")
+        self.assertIsNone(lat3)
+        self.assertIn("TLS handshake", err3)
+        self.assertTrue(done3)
+
+    def test_ru_check_task_routed_to_high_priority_queue(self):
+        from celery_app import app
+
+        self.assertEqual(
+            app.conf.task_routes["tasks.check_ru_reachability_task"]["queue"],
+            "high_priority",
+        )
+
+    async def test_sub_server_fills_empty_reality_fp_and_caps_clusters(self):
+        import base64
+        from aiohttp.test_utils import make_mocked_request
+        from utils.sub_server import SubscriptionServer
+
+        fake_user = SimpleNamespace(
+            use_fragment=False,
+            subscription_limit=0,
+            country_filter=None,
+            tags_filter=None,
+            protocol_filter=None,
+        )
+        # 12 clones from the same uuid:port cluster with empty fp=
+        fake_subs = [
+            SimpleNamespace(
+                vless_key=f"vless://652c1a22-1b2a-42f0-8b01-16de5ca99da3@1.2.3.{i}:52014?security=reality&fp=&sni=cloudflare.com#S{i}",
+                region="🇩🇪 Germany",
+                speed_mbps=30.0,
+                ai_available=True,
+                no_ads=False,
+                is_ru_available=True,
+                latency_ms=30 + i,
+            )
+            for i in range(1, 13)
+        ]
+        req = make_mocked_request(
+            "GET",
+            "/sub64?id=7485721661",
+            headers={"User-Agent": "NekoBox/Android/1.3.4"},
+        )
+        with (
+            patch("utils.sub_server.UserRepo.get_user", new_callable=AsyncMock, return_value=fake_user),
+            patch("utils.sub_server.SubRepo.get_smart_keys", new_callable=AsyncMock, return_value=fake_subs),
+            patch.object(SubscriptionServer, "_get_external_links", new_callable=AsyncMock, return_value=[]),
+        ):
+            resp = await SubscriptionServer.handle_subscription(req)
+
+        self.assertEqual(resp.status, 200)
+        decoded_lines = [l for l in base64.b64decode(resp.text).decode("utf-8").splitlines() if l.strip()]
+        self.assertEqual(len(decoded_lines), 8)
+        self.assertTrue(all("fp=chrome" in l for l in decoded_lines))
+
 
 if __name__ == "__main__":
     unittest.main()

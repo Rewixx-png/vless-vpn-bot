@@ -3,7 +3,7 @@ import time
 import logging
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timedelta, timezone
-from sqlalchemy import select, delete, update, func, text, or_
+from sqlalchemy import select, delete, update, func, text, or_, case
 from sqlalchemy.orm import load_only
 from database.core import async_session_factory
 from database.models import BlacklistedItem, Subscription
@@ -26,7 +26,10 @@ _HIGH_SPEED_TAG_MBPS = float(SUBSCRIPTION_SETTINGS.get("high_speed_tag_mbps", 10
 _STABLE_MIN_STREAK = int(SUBSCRIPTION_SETTINGS.get("stable_min_streak", 144))
 _AUTO_CLEAN_MINUTES = int(SUBSCRIPTION_SETTINGS.get("auto_clean_minutes", 30))
 _REGIONS_CACHE_TTL = int(SUBSCRIPTION_SETTINGS.get("regions_cache_ttl", 60))
+_MIN_RU_ALIVE_STRICT = max(1, int(SUBSCRIPTION_SETTINGS.get("min_ru_alive_for_strict_filter", 10)))
 _BATCH_CHUNK_SIZE = max(50, int(DATABASE_SETTINGS.get("batch_chunk_size", 250)))
+_RU_ALIVE_STATUSES = ("vpn_alive", "tcp_alive", "alive")
+_RU_DEAD_STATUSES = ("timeout", "vpn_timeout", "error", "vpn_error")
 
 _TAG_PATTERNS = {
     "mts": [
@@ -357,13 +360,50 @@ class SubRepo:
                     "WHEN ru_status IN ('alive', 'tcp_alive') THEN 1 "
                     "WHEN ru_status IS NULL OR ru_status = 'unknown' THEN 2 ELSE 3 END"
                 )
-                stmt = stmt.order_by(ru_priority, quic_priority, Subscription.speed_mbps.desc())
 
+                # Exclude servers explicitly blocked by Russian TSPU/DPI
+                not_ru_dead_cond = or_(
+                    Subscription.ru_status.is_(None),
+                    Subscription.ru_status.notin_(_RU_DEAD_STATUSES),
+                )
+
+                ru_alive_total_stmt = select(func.count(Subscription.id)).where(
+                    Subscription.is_active == True,
+                    Subscription.speed_mbps >= _MIN_ACTIVE_SPEED_MBPS,
+                    Subscription.ru_status.in_(_RU_ALIVE_STATUSES),
+                )
+                ru_alive_total = int((await session.execute(ru_alive_total_stmt)).scalar() or 0)
+
+                order_clauses = (
+                    ru_priority,
+                    Subscription.ru_latency_ms.asc().nullslast(),
+                    quic_priority,
+                    Subscription.speed_mbps.desc(),
+                )
+
+                if ru_alive_total >= _MIN_RU_ALIVE_STRICT:
+                    strict_stmt = stmt.where(
+                        Subscription.ru_status.in_(_RU_ALIVE_STATUSES)
+                    ).order_by(*order_clauses)
+                    if limit > 0:
+                        strict_stmt = strict_stmt.limit(limit)
+                    strict_rows = (await session.execute(strict_stmt)).scalars().all()
+                    if strict_rows:
+                        return strict_rows
+
+                filtered_stmt = stmt.where(not_ru_dead_cond).order_by(*order_clauses)
                 if limit > 0:
-                    stmt = stmt.limit(limit)
+                    filtered_stmt = filtered_stmt.limit(limit)
 
-                result = await session.execute(stmt)
-                return result.scalars().all()
+                rows = (await session.execute(filtered_stmt)).scalars().all()
+                if rows:
+                    return rows
+
+                # Last-resort fallback only if every single active config was marked RU-dead
+                fallback_stmt = stmt.order_by(*order_clauses)
+                if limit > 0:
+                    fallback_stmt = fallback_stmt.limit(limit)
+                return (await session.execute(fallback_stmt)).scalars().all()
         except Exception as e:
             logger.error(f"get_smart_keys error: {e}")
             return []
@@ -373,6 +413,20 @@ class SubRepo:
         safe_limit = max(1, min(int(limit or 30), 200))
         try:
             async with async_session_factory() as session:
+                # Prioritize unchecked configs and non-52014/non-cloudflare servers first
+                # so quota isn't spent on hundreds of clones of a single blocked cluster.
+                cluster_priority = case(
+                    (
+                        (~Subscription.vless_key.like("%:52014%"))
+                        & (~Subscription.vless_key.ilike("%sni=cloudflare.com%")),
+                        0,
+                    ),
+                    else_=1,
+                )
+                unchecked_priority = case(
+                    (Subscription.ru_checked_at.is_(None), 0),
+                    else_=1,
+                )
                 stmt = (
                     select(Subscription)
                     .where(
@@ -384,17 +438,28 @@ class SubRepo:
                         ),
                     )
                     .order_by(
-                        text("ru_checked_at ASC NULLS FIRST"),
+                        unchecked_priority,
+                        cluster_priority,
+                        Subscription.ru_checked_at.asc().nullsfirst(),
+                        Subscription.latency_ms.asc().nullslast(),
                         Subscription.speed_mbps.desc(),
                     )
-                    .limit(safe_limit)
+                    .limit(safe_limit * 4)
                 )
                 result = await session.execute(stmt)
                 items = []
+                seen_hosts: set[str] = set()
                 for sub in result.scalars().all():
                     url = str(sub.vless_key or "").strip()
                     scheme = url.split("://", 1)[0].lower() if "://" in url else ""
+                    m = _SERVER_ADDR_RE.search(url)
+                    host_key = m.group(1).lower() if m else f"id:{sub.id}"
+                    if host_key in seen_hosts:
+                        continue
+                    seen_hosts.add(host_key)
                     items.append({"id": int(sub.id), "url": url, "protocol": scheme})
+                    if len(items) >= safe_limit:
+                        break
                 return items
         except Exception as e:
             logger.error(f"get_ru_check_batch error: {e}")

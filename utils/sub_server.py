@@ -794,8 +794,27 @@ echo "logs: $DIR/worker.log"
 
             renamed_links = []
             region_counters = {}
+            cluster_counters: dict[tuple[str, str, str], int] = {}
+            max_per_cluster = max(0, int(SUBSCRIPTION_SETTINGS.get("max_per_cluster", 8)))
 
             for sub in subs:
+                base_link = (sub.vless_key or "").strip()
+                scheme = base_link.split("://", 1)[0].lower() if "://" in base_link else ""
+
+                # Cap clones from a single public cluster (same auth/uuid + port)
+                if max_per_cluster > 0 and "://" in base_link and "@" in base_link:
+                    try:
+                        body = base_link.split("://", 1)[1].split("#", 1)[0]
+                        auth_part, rest_part = body.split("@", 1)
+                        hostport = rest_part.split("?", 1)[0].split("/", 1)[0]
+                        port_part = hostport.rsplit(":", 1)[1] if ":" in hostport else ""
+                        cluster_key = (scheme, auth_part[:36].lower(), port_part)
+                        if cluster_counters.get(cluster_key, 0) >= max_per_cluster:
+                            continue
+                        cluster_counters[cluster_key] = cluster_counters.get(cluster_key, 0) + 1
+                    except Exception:
+                        pass
+
                 region_name = sub.region if sub.region else "🌍 UNK"
                 if region_name not in region_counters:
                     region_counters[region_name] = 1
@@ -803,7 +822,7 @@ echo "logs: $DIR/worker.log"
                     region_counters[region_name] += 1
                 count = region_counters[region_name]
 
-                is_wl = SubscriptionServer._is_whitelist_config(sub.vless_key)
+                is_wl = SubscriptionServer._is_whitelist_config(base_link)
                 final_name = SubscriptionServer._format_name(
                     region_name=region_name,
                     count=count,
@@ -814,7 +833,11 @@ echo "logs: $DIR/worker.log"
                     no_ads=sub.no_ads,
                 )
 
-                base_link = (sub.vless_key or "").strip()
+                # Ensure Reality links always carry a valid uTLS fingerprint for NekoBox/sing-box
+                link_no_frag = base_link.split("#", 1)[0].lower()
+                if "security=reality" in link_no_frag:
+                    if "fp=" not in link_no_frag or "fp=&" in link_no_frag or link_no_frag.endswith("fp="):
+                        base_link = LinkParser.update_param(base_link, "fp", "chrome")
 
                 if use_fragment:
                     if "security=tls" in base_link or "security=reality" in base_link:
@@ -825,7 +848,6 @@ echo "logs: $DIR/worker.log"
                                 str(SUBSCRIPTION_SETTINGS.get("fragment_value", "10-30,10-30,tlshello")),
                             )
 
-                scheme = base_link.split("://", 1)[0].lower() if "://" in base_link else ""
                 if scheme in RENAMED_FRAGMENT_SCHEMES:
                     clean_link = base_link.split("#", 1)[0]
                     renamed_links.append(f"{clean_link}#{urllib.parse.quote(final_name)}")

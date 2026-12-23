@@ -6,8 +6,10 @@ resource budgets lives here so you can tune the bot from one place.
 """
 
 FIXED_SOURCE_URLS: list[str] = [
-    "https://github.com/igareck/vpn-configs-for-russia/blob/main/Vless-Reality-White-Lists-Rus-Mobile-2.txt",
-    "https://github.com/igareck/vpn-configs-for-russia/blob/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-checked.txt",
     "https://gist.githubusercontent.com/pythoneer-dev-q/dd66ec52d2a44084a957ba7f4dc33cd0/raw/wifi.txt",
     "https://gist.githubusercontent.com/pythoneer-dev-q/49c33dd8d4e279611e30a8c6fd938230/raw/mobile.txt",
     "https://raw.githubusercontent.com/kort0881/vpn-checker-backend/main/checked/RU_Best/ru_white_part1.txt",
@@ -245,6 +247,8 @@ SUBSCRIPTION_SETTINGS = {
     "fragment_value": "10-30,10-30,tlshello",
     "tg_proxy_page_size": 16,
     "tg_proxy_cache_max_age": 3600,
+    "max_per_cluster": 8,
+    "min_ru_alive_for_strict_filter": 5,
 }
 
 TG_PROXY_SETTINGS = {
@@ -302,7 +306,7 @@ WORKER_SETTINGS = {
 BEAT_SCHEDULE = {
     "collector_interval": 1800,
     "stability_interval": 3600,
-    "ru_check_interval": 600,
+    "ru_check_interval": 480,
     "geoip_update_interval": 1209600,
     "resolve_unk_interval": 86400,
     "backup_interval": 86400,
@@ -312,7 +316,22 @@ BEAT_SCHEDULE = {
 
 RU_CHECK_SETTINGS = {
     "enabled": True,
-    "provider": "check-host",
+    "provider": "globalping",
+    "globalping_api_base": "https://api.globalping.io/v1",
+    "globalping_isp_pairs": (
+        (
+            {"country": "RU", "asn": 8359, "limit": 1},   # MTS
+            {"country": "RU", "asn": 12389, "limit": 1},  # Rostelecom
+        ),
+        (
+            {"country": "RU", "asn": 3216, "limit": 1},   # Vimpelcom (Beeline)
+            {"country": "RU", "network": "ER-Telecom Holding", "limit": 1},  # Dom.ru
+        ),
+    ),
+    "globalping_poll_initial_sec": 9.0,
+    "globalping_poll_retry_sec": 4.0,
+    "globalping_poll_max_attempts": 2,
+    "globalping_post_concurrency": 5,
     "api_base": "https://check-host.net",
     "fallback_nodes": (
         "ru1.node.check-host.net",
@@ -323,12 +342,12 @@ RU_CHECK_SETTINGS = {
     ),
     "nodes_per_check": 2,
     "nodes_cache_ttl": 3600,
-    "batch_size": 12,
+    "batch_size": 15,
     "poll_initial_delay_sec": 2.5,
     "poll_retry_delay_sec": 2.0,
     "poll_max_attempts": 3,
     "between_items_delay_sec": 2.5,
-    "request_timeout_sec": 12.0,
+    "request_timeout_sec": 15.0,
     "lock_ttl_sec": 900,
 }
 

@@ -51,7 +51,7 @@ async def check_ru_reachability_task() -> Dict[str, Any]:
         if lock_client is None:
             return {"status": "skipped", "reason": "already_running"}
 
-        batch_size = max(1, int(RU_CHECK_SETTINGS.get("batch_size", 12)))
+        batch_size = max(1, int(RU_CHECK_SETTINGS.get("batch_size", 15)))
         items = await SubRepo.get_ru_check_batch(limit=batch_size)
         if not items:
             return {"checked": 0, "updated": 0}
@@ -60,40 +60,48 @@ async def check_ru_reachability_task() -> Dict[str, Any]:
         results = check_res.get("results") or []
         rate_limited = bool(check_res.get("rate_limited"))
         nodes_used = check_res.get("nodes_used") or []
+        provider = str(check_res.get("provider") or "globalping")
 
         updated = await SubRepo.apply_ru_check_results(results) if results else 0
-        alive_count = sum(1 for r in results if r.get("status") in {"tcp_alive", "vpn_alive", "alive"})
+        full_alive_count = sum(1 for r in results if r.get("status") == "vpn_alive")
+        partial_alive_count = sum(1 for r in results if r.get("status") in {"tcp_alive", "alive"})
+        alive_count = full_alive_count + partial_alive_count
         timeout_count = sum(1 for r in results if r.get("status") in {"timeout", "vpn_timeout"})
         error_count = len(results) - alive_count - timeout_count
 
         logger.info(
-            "RU check-host finished: checked=%s updated=%s alive=%s timeout=%s err=%s rate_limited=%s",
+            "RU check (%s) finished: checked=%s updated=%s full_alive=%s partial=%s timeout=%s err=%s rate_limited=%s",
+            provider,
             len(results),
             updated,
-            alive_count,
+            full_alive_count,
+            partial_alive_count,
             timeout_count,
             error_count,
             rate_limited,
         )
 
         if results:
-            nodes_label = ", ".join(n.split(".")[0] for n in nodes_used[:5]) or "ru"
-            rl_note = "\n⚠️ Достигнут лимит check-host.net (429), пачка остановлена досрочно." if rate_limited else ""
+            nodes_label = ", ".join(n.split(".")[0] for n in nodes_used[:5]) or "RU ISP"
+            provider_title = "Globalping RU ISP TLS" if provider == "globalping" else "check-host.net TCP"
+            rl_note = f"\n⚠️ Достигнут лимит {provider}, пачка остановлена досрочно." if rate_limited else ""
             await Reporter.send_system_log(
                 bot,
                 (
-                    "🇷🇺 <b>RU Check (check-host.net)</b>\n"
-                    f"Ноды: <code>{nodes_label}</code>\n"
+                    f"🇷🇺 <b>RU Check ({provider_title})</b>\n"
+                    f"Провайдеры: <code>{nodes_label}</code>\n"
                     f"Проверено: <b>{len(results)}</b> | Обновлено: <b>{updated}</b>\n"
-                    f"✅ TCP доступен из РФ: <b>{alive_count}</b>\n"
-                    f"⏱ Таймаут: <b>{timeout_count}</b> | ❌ Ошибки: <b>{error_count}</b>"
+                    f"✅ Прошли 2+ ISP (TLS): <b>{full_alive_count}</b> | 🟡 1 ISP: <b>{partial_alive_count}</b>\n"
+                    f"🚫 Блок ТСПУ / таймаут: <b>{timeout_count}</b> | ❌ Ошибки: <b>{error_count}</b>"
                     f"{rl_note}"
                 ),
             )
 
         return {
+            "provider": provider,
             "checked": len(results),
             "updated": updated,
+            "full_alive": full_alive_count,
             "alive": alive_count,
             "timeout": timeout_count,
             "errors": error_count,
