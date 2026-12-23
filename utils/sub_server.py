@@ -796,10 +796,20 @@ echo "logs: $DIR/worker.log"
             region_counters = {}
             cluster_counters: dict[tuple[str, str, str], int] = {}
             max_per_cluster = max(0, int(SUBSCRIPTION_SETTINGS.get("max_per_cluster", 8)))
+            is_singbox_core_client = any(
+                x in user_agent for x in ["nekobox", "nekoray", "sing-box", "singbox", "hiddify"]
+            )
 
             for sub in subs:
                 base_link = (sub.vless_key or "").strip()
                 scheme = base_link.split("://", 1)[0].lower() if "://" in base_link else ""
+                link_no_frag = base_link.split("#", 1)[0].lower()
+
+                # NekoBox / sing-box clients don't support Xray's xhttp/splithttp transport
+                if is_singbox_core_client and (
+                    "type=xhttp" in link_no_frag or "type=splithttp" in link_no_frag
+                ):
+                    continue
 
                 # Cap clones from a single public cluster (same auth/uuid + port)
                 if max_per_cluster > 0 and "://" in base_link and "@" in base_link:
@@ -834,10 +844,18 @@ echo "logs: $DIR/worker.log"
                 )
 
                 # Ensure Reality links always carry a valid uTLS fingerprint for NekoBox/sing-box
-                link_no_frag = base_link.split("#", 1)[0].lower()
                 if "security=reality" in link_no_frag:
                     if "fp=" not in link_no_frag or "fp=&" in link_no_frag or link_no_frag.endswith("fp="):
                         base_link = LinkParser.update_param(base_link, "fp", "chrome")
+
+                # Ensure WS links always carry explicit Host header (NekoBox sends raw IP otherwise)
+                if "type=ws" in link_no_frag and (
+                    "host=" not in link_no_frag or "host=&" in link_no_frag or link_no_frag.endswith("host=")
+                ):
+                    parsed_ws = LinkParser.parse_vless(base_link) if scheme == "vless" else None
+                    ws_sni = (parsed_ws.get("sni") or "").strip() if parsed_ws else ""
+                    if ws_sni:
+                        base_link = LinkParser.update_param(base_link, "host", ws_sni)
 
                 if use_fragment:
                     if "security=tls" in base_link or "security=reality" in base_link:

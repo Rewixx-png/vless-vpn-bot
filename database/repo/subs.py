@@ -383,7 +383,14 @@ class SubRepo:
 
                 if ru_alive_total >= _MIN_RU_ALIVE_STRICT:
                     strict_stmt = stmt.where(
-                        Subscription.ru_status.in_(_RU_ALIVE_STATUSES)
+                        or_(
+                            Subscription.ru_status.in_(_RU_ALIVE_STATUSES),
+                            Subscription.vless_key.like("hy2://%"),
+                            Subscription.vless_key.like("hysteria2://%"),
+                            Subscription.vless_key.like("tuic://%"),
+                            Subscription.region.ilike("%Russia%"),
+                            Subscription.region.ilike("%Росси%"),
+                        )
                     ).order_by(*order_clauses)
                     if limit > 0:
                         strict_stmt = strict_stmt.limit(limit)
@@ -413,12 +420,15 @@ class SubRepo:
         safe_limit = max(1, min(int(limit or 30), 200))
         try:
             async with async_session_factory() as session:
-                # Prioritize unchecked configs and non-52014/non-cloudflare servers first
-                # so quota isn't spent on hundreds of clones of a single blocked cluster.
+                # Prioritize unchecked Reality/TCP/gRPC configs on standard ports first,
+                # skip xhttp/splithttp (unsupported by NekoBox/sing-box) and deprioritize
+                # bulk 52014/cloudflare & AWS ir-learn/cloudfront pools often blocked on RU mobile.
                 cluster_priority = case(
                     (
                         (~Subscription.vless_key.like("%:52014%"))
-                        & (~Subscription.vless_key.ilike("%sni=cloudflare.com%")),
+                        & (~Subscription.vless_key.ilike("%sni=cloudflare.com%"))
+                        & (~Subscription.vless_key.ilike("%ir-learn.com%"))
+                        & (~Subscription.vless_key.ilike("%cloudfront.net%")),
                         0,
                     ),
                     else_=1,
@@ -436,6 +446,8 @@ class SubRepo:
                             Subscription.vless_key.like("vless://%"),
                             Subscription.vless_key.like("trojan://%"),
                         ),
+                        ~Subscription.vless_key.ilike("%type=xhttp%"),
+                        ~Subscription.vless_key.ilike("%type=splithttp%"),
                     )
                     .order_by(
                         unchecked_priority,

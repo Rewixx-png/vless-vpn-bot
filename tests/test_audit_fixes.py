@@ -534,6 +534,56 @@ class CheckHostRuCheckerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(decoded_lines), 8)
         self.assertTrue(all("fp=chrome" in l for l in decoded_lines))
 
+    async def test_nekobox_filters_xhttp_and_fills_ws_host(self):
+        import base64
+        from aiohttp.test_utils import make_mocked_request
+        from utils.sub_server import SubscriptionServer
+
+        fake_user = SimpleNamespace(
+            use_fragment=False,
+            subscription_limit=0,
+            country_filter=None,
+            tags_filter=None,
+            protocol_filter=None,
+        )
+        fake_subs = [
+            SimpleNamespace(
+                vless_key="vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=tls&type=xhttp&sni=example.com#XHTTP",
+                region="🇩🇪 Germany",
+                speed_mbps=30.0,
+                ai_available=True,
+                no_ads=False,
+                is_ru_available=True,
+                latency_ms=40,
+            ),
+            SimpleNamespace(
+                vless_key="vless://22222222-2222-2222-2222-222222222222@40.180.36.153:443?security=tls&type=ws&path=/ws&sni=ws.example.com#WS",
+                region="🇮🇪 Ireland",
+                speed_mbps=30.0,
+                ai_available=True,
+                no_ads=False,
+                is_ru_available=True,
+                latency_ms=50,
+            ),
+        ]
+        req = make_mocked_request(
+            "GET",
+            "/sub64?id=7485721661",
+            headers={"User-Agent": "NekoBox/Android/1.3.4"},
+        )
+        with (
+            patch("utils.sub_server.UserRepo.get_user", new_callable=AsyncMock, return_value=fake_user),
+            patch("utils.sub_server.SubRepo.get_smart_keys", new_callable=AsyncMock, return_value=fake_subs),
+            patch.object(SubscriptionServer, "_get_external_links", new_callable=AsyncMock, return_value=[]),
+        ):
+            resp = await SubscriptionServer.handle_subscription(req)
+
+        self.assertEqual(resp.status, 200)
+        decoded_lines = [l for l in base64.b64decode(resp.text).decode("utf-8").splitlines() if l.strip()]
+        self.assertEqual(len(decoded_lines), 1)
+        self.assertNotIn("type=xhttp", decoded_lines[0])
+        self.assertIn("host=ws.example.com", decoded_lines[0])
+
 
 if __name__ == "__main__":
     unittest.main()
