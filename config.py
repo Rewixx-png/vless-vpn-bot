@@ -97,9 +97,10 @@ from aiogram.client.telegram import TelegramAPIServer
 
 
 def make_bot() -> Bot:
+    base_url = config.TELEGRAM_API_URL.rstrip("/")
     api = TelegramAPIServer(
-        base=config.TELEGRAM_API_URL + "/bot{token}/{method}",
-        file=config.TELEGRAM_API_URL + "/file/bot{token}/{path}",
+        base=base_url + "/bot{token}/{method}",
+        file=base_url + "/file/bot{token}/{path}",
     )
     return Bot(
         token=config.BOT_TOKEN.get_secret_value(),

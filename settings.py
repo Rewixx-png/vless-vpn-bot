@@ -302,11 +302,34 @@ WORKER_SETTINGS = {
 BEAT_SCHEDULE = {
     "collector_interval": 1800,
     "stability_interval": 3600,
+    "ru_check_interval": 600,
     "geoip_update_interval": 1209600,
     "resolve_unk_interval": 86400,
     "backup_interval": 86400,
     "tg_proxy_interval": 3600,
     "user_probe_interval": 21600,
+}
+
+RU_CHECK_SETTINGS = {
+    "enabled": True,
+    "provider": "check-host",
+    "api_base": "https://check-host.net",
+    "fallback_nodes": (
+        "ru1.node.check-host.net",
+        "ru2.node.check-host.net",
+        "ru3.node.check-host.net",
+        "ru4.node.check-host.net",
+        "ru5.node.check-host.net",
+    ),
+    "nodes_per_check": 2,
+    "nodes_cache_ttl": 3600,
+    "batch_size": 12,
+    "poll_initial_delay_sec": 2.5,
+    "poll_retry_delay_sec": 2.0,
+    "poll_max_attempts": 3,
+    "between_items_delay_sec": 2.5,
+    "request_timeout_sec": 12.0,
+    "lock_ttl_sec": 900,
 }
 
 BOT_SETTINGS = {

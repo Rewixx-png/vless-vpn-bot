@@ -13,10 +13,11 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-os.environ.setdefault("BOT_TOKEN", "123456:TESTTOKEN")
-os.environ.setdefault("ADMIN_IDS", "[12345]")
-os.environ.setdefault("DB_URL", "postgresql+asyncpg://user:pass@127.0.0.1/testdb")
-os.environ.setdefault("CRYPTO_BOT_TOKEN", "12345:TESTCRYPTO")
+if not (ROOT_DIR / ".env").exists():
+    os.environ.setdefault("BOT_TOKEN", "123456:TESTTOKEN")
+    os.environ.setdefault("ADMIN_IDS", "[12345]")
+    os.environ.setdefault("DB_URL", "postgresql+asyncpg://user:pass@127.0.0.1/testdb")
+    os.environ.setdefault("CRYPTO_BOT_TOKEN", "12345:TESTCRYPTO")
 
 
 class SettingsAndConfigTests(unittest.TestCase):
@@ -36,6 +37,7 @@ class SettingsAndConfigTests(unittest.TestCase):
             "BATCH_PROCESSOR_SETTINGS",
             "WORKER_SETTINGS",
             "BEAT_SCHEDULE",
+            "RU_CHECK_SETTINGS",
             "BOT_SETTINGS",
             "RU_PROXY_MONITOR_SETTINGS",
         ]
@@ -298,14 +300,64 @@ class HandlerBugFixTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(res)
         self.assertFalse(called)
 
-        # Admin (12345 from env default) should pass
+        # Admin (from configured ADMIN_IDS) should pass
+        from config import config
+
+        admin_id = config.ADMIN_IDS[0]
         fake_admin_cb = SimpleNamespace(
-            from_user=SimpleNamespace(id=12345),
+            from_user=SimpleNamespace(id=admin_id),
             answer=AsyncMock(),
         )
         res2 = await mw(next_handler, fake_admin_cb, {})
         self.assertEqual(res2, "ok")
         self.assertTrue(called)
+
+
+class CheckHostRuCheckerTests(unittest.TestCase):
+    def test_parse_check_result_alive_picks_min_latency(self):
+        from utils.ru_check_host import CheckHostRuChecker
+
+        payload = {
+            "ru1.node.check-host.net": [{"address": "1.1.1.1", "time": 0.042}],
+            "ru2.node.check-host.net": [{"address": "1.1.1.1", "time": 0.015}],
+        }
+        status, latency, err = CheckHostRuChecker.parse_check_result(payload)
+        self.assertEqual(status, "tcp_alive")
+        self.assertEqual(latency, 15)
+        self.assertIsNone(err)
+
+    def test_parse_check_result_mixed_alive_and_timeout(self):
+        from utils.ru_check_host import CheckHostRuChecker
+
+        payload = {
+            "ru1.node.check-host.net": [{"error": "Connection timed out"}],
+            "ru2.node.check-host.net": [{"address": "1.1.1.1", "time": 0.088}],
+        }
+        status, latency, err = CheckHostRuChecker.parse_check_result(payload)
+        self.assertEqual(status, "tcp_alive")
+        self.assertEqual(latency, 88)
+        self.assertIsNone(err)
+
+    def test_parse_check_result_timeout_and_pending(self):
+        from utils.ru_check_host import CheckHostRuChecker
+
+        status, latency, err = CheckHostRuChecker.parse_check_result(
+            {"ru1.node.check-host.net": [{"error": "Connection timed out"}]}
+        )
+        self.assertEqual(status, "timeout")
+        self.assertIsNone(latency)
+        self.assertIn("timed out", err)
+
+        pending = CheckHostRuChecker.parse_check_result(
+            {"ru1.node.check-host.net": None, "ru2.node.check-host.net": None}
+        )
+        self.assertEqual(pending, (None, None, None))
+
+    def test_format_host_port_ipv4_and_ipv6(self):
+        from utils.ru_check_host import CheckHostRuChecker
+
+        self.assertEqual(CheckHostRuChecker.format_host_port("1.2.3.4", 443), "1.2.3.4:443")
+        self.assertEqual(CheckHostRuChecker.format_host_port("2001:db8::1", 443), "[2001:db8::1]:443")
 
 
 if __name__ == "__main__":

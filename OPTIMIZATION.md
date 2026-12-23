@@ -37,6 +37,7 @@
 - `TG_PROXY_SETTINGS` — источники и лимиты проверки Telegram-прокси (`include_socks5=False` по умолчанию).
 - `DATABASE_SETTINGS` — размер пула соединений и чанков батч-обновлений.
 - `WORKER_SETTINGS` и `BEAT_SCHEDULE` — политика Celery и расписание периодических задач.
+- `RU_CHECK_SETTINGS` — бесплатная 24/7 проверка доступности конфигов из РФ через ноды `check-host.net` (`ru1..ru5`) без RU VPS и Termux.
 - `BOT_SETTINGS` — троттлинг, дайджест, логирование действий, лимит частоты error-алертов.
 - `RU_PROXY_MONITOR_SETTINGS` — хост/порты и интервал мониторинга туннеля.
 

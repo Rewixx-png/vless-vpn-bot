@@ -32,6 +32,7 @@ app.conf.task_routes = {
     "tasks.run_admin_recheck_task": {"queue": "high_priority"},
     "tasks.run_collector_task": {"queue": "low_priority"},
     "tasks.check_stability_task": {"queue": "low_priority"},
+    "tasks.check_ru_reachability_task": {"queue": "low_priority"},
     "tasks.update_geoip_task": {"queue": "low_priority"},
     "tasks.resolve_unk_regions_task": {"queue": "low_priority"},
     "tasks.run_backup_snapshot_task": {"queue": "low_priority"},
@@ -47,6 +48,10 @@ app.conf.beat_schedule = {
     "check-stability-periodic": {
         "task": "tasks.check_stability_task",
         "schedule": float(BEAT_SCHEDULE.get("stability_interval", 3600.0)),
+    },
+    "check-ru-reachability-periodic": {
+        "task": "tasks.check_ru_reachability_task",
+        "schedule": float(BEAT_SCHEDULE.get("ru_check_interval", 600.0)),
     },
     "update-geoip-biweekly": {
         "task": "tasks.update_geoip_task",
