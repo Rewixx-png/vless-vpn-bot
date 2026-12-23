@@ -67,18 +67,17 @@ class XrayExecutor:
         else:
             return None
 
-        server: dict = {
+        settings: dict = {
             "address": host,
             "port": port,
         }
         if username:
-            server["users"] = [{"user": username, "pass": password}]
+            settings["user"] = username
+            settings["pass"] = password
 
         return {
             "protocol": protocol,
-            "settings": {
-                "servers": [server],
-            },
+            "settings": settings,
             "tag": "ru-upstream",
         }
 
@@ -88,13 +87,9 @@ class XrayExecutor:
             outbound: dict = {
                 "protocol": "trojan",
                 "settings": {
-                    "servers": [
-                        {
-                            "address": parsed["server"],
-                            "port": parsed["port"],
-                            "password": parsed["password"],
-                        }
-                    ]
+                    "address": parsed["server"],
+                    "port": parsed["port"],
+                    "password": parsed["password"],
                 },
                 "streamSettings": {
                     "network": parsed.get("type", "tcp"),
@@ -111,19 +106,18 @@ class XrayExecutor:
             if parsed["security"] == "reality" and not flow and parsed["type"] == "tcp":
                 flow = "xtls-rprx-vision"
 
+            vless_settings: dict = {
+                "address": parsed["server"],
+                "port": parsed["port"],
+                "id": parsed["uuid"],
+                "encryption": encryption,
+            }
+            if flow:
+                vless_settings["flow"] = flow
+
             outbound = {
                 "protocol": "vless",
-                "settings": {
-                    "vnext": [
-                        {
-                            "address": parsed["server"],
-                            "port": parsed["port"],
-                            "users": [
-                                {"id": parsed["uuid"], "encryption": encryption, "flow": flow}
-                            ],
-                        }
-                    ]
-                },
+                "settings": vless_settings,
                 "streamSettings": {
                     "network": parsed["type"],
                     "security": parsed["security"],
@@ -135,10 +129,7 @@ class XrayExecutor:
         outbounds = [outbound]
         upstream_outbound = XrayExecutor._build_upstream_outbound(upstream_proxy or {})
         if upstream_outbound:
-            outbound["proxySettings"] = {
-                "tag": upstream_outbound["tag"],
-                "transportLayer": True,
-            }
+            stream["sockopt"] = {"dialerProxy": upstream_outbound["tag"]}
             outbounds.append(upstream_outbound)
 
         if parsed["security"] in ["tls", "reality"]:
@@ -174,15 +165,10 @@ class XrayExecutor:
                 "path": parsed.get("path", "/"),
                 "host": parsed.get("host") or parsed.get("sni") or parsed["server"],
             }
-        elif parsed["type"] == "splithttp":
-            stream["splithttpSettings"] = {
-                "path": parsed.get("path", "/"),
-                "host": parsed.get("host") or parsed.get("sni") or parsed["server"],
-            }
-        elif parsed["type"] == "xhttp":
-            stream["network"] = "splithttp"
-            stream["splithttpSettings"] = {
-                "path": parsed.get("path", "/"),
+        elif parsed["type"] in ("splithttp", "xhttp"):
+            stream["network"] = "xhttp"
+            stream["xhttpSettings"] = {
+                "path": parsed.get("path", "/") or "/",
                 "host": parsed.get("host") or parsed.get("sni") or parsed["server"],
                 "mode": parsed.get("mode", "auto") or "auto",
             }
@@ -274,10 +260,11 @@ class XrayExecutor:
 
             process = await asyncio.create_subprocess_exec(
                 cls.XRAY_BIN,
+                "run",
                 "-c",
                 config_path,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True,
                 env=cls._build_subprocess_env(),
             )
@@ -286,14 +273,14 @@ class XrayExecutor:
             deadline = time.monotonic() + cls.BIND_TIMEOUT_SEC
             while time.monotonic() < deadline:
                 if process.returncode is not None:
-                    stderr_data = b""
+                    out_data = b""
                     try:
-                        _, stderr_data = await asyncio.wait_for(process.communicate(), timeout=0.5)
+                        out_data, _ = await asyncio.wait_for(process.communicate(), timeout=0.5)
                     except Exception:
                         pass
                     error_lines = [
                         line
-                        for line in (stderr_data or b"").decode(errors="ignore").splitlines()
+                        for line in (out_data or b"").decode(errors="ignore").splitlines()
                         if line.strip()
                         and "Xray, Penetrates Everything" not in line
                         and "A unified platform" not in line

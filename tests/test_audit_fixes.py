@@ -201,6 +201,32 @@ class CheckerAndProtocolFixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tuic_obs[0]["server"], "1.2.3.4")
         self.assertEqual(tuic_obs[0]["uuid"], "11111111-2222-3333-4444-555555555555")
 
+    def test_xray_generates_flat_vless_trojan_and_dialer_proxy_for_v26(self):
+        from utils.checker.xray import XrayExecutor
+        from utils.parser import LinkParser
+
+        vless = LinkParser.parse_vless(
+            "vless://f189684b-6213-4c0d-a2e3-cb8860f5d4c5@1.2.3.4:443?security=tls&type=xhttp#v"
+        )
+        cfg = XrayExecutor._generate_config(
+            vless,
+            23456,
+            upstream_proxy={"scheme": "socks5", "host": "127.0.0.1", "port": 1080},
+        )
+        ob = cfg["outbounds"][0]
+        self.assertIn("address", ob["settings"])
+        self.assertNotIn("vnext", ob["settings"])
+        self.assertEqual(ob["streamSettings"]["network"], "xhttp")
+        self.assertIn("xhttpSettings", ob["streamSettings"])
+        self.assertEqual(ob["streamSettings"]["sockopt"]["dialerProxy"], "ru-upstream")
+        self.assertNotIn("proxySettings", ob)
+        self.assertEqual(cfg["outbounds"][1]["settings"]["address"], "127.0.0.1")
+
+        trojan = LinkParser.parse_trojan("trojan://secret@1.2.3.4:443?security=tls#t")
+        tcfg = XrayExecutor._generate_config(trojan, 23457)
+        self.assertEqual(tcfg["outbounds"][0]["settings"]["password"], "secret")
+        self.assertNotIn("servers", tcfg["outbounds"][0]["settings"])
+
 
 class BatchAndCollectorOptimizationTests(unittest.IsolatedAsyncioTestCase):
     async def test_cpu_adaptive_processor_collect_results_false(self):
