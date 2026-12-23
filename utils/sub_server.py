@@ -682,7 +682,7 @@ echo "logs: $DIR/worker.log"
                 x in user_agent for x in ["clash", "flclash", "stash", "meta", "verge"]
             )
             is_singbox = any(
-                x in user_agent for x in ["sing-box", "singbox", "nekobox", "nekoray", "hiddify-next"]
+                x in user_agent for x in ["sing-box", "singbox", "hiddify-next"]
             ) or format_param in ("singbox", "sing-box", "sb")
             is_hiddify = "hiddify" in user_agent and not is_singbox
             is_v2raytun = "v2raytun" in user_agent
