@@ -315,7 +315,7 @@ BEAT_SCHEDULE = {
 }
 
 RU_CHECK_SETTINGS = {
-    "enabled": True,
+    "enabled": False,
     "provider": "globalping",
     "globalping_api_base": "https://api.globalping.io/v1",
     "globalping_isp_pairs": (

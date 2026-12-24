@@ -8,7 +8,7 @@ from sqlalchemy.orm import load_only
 from database.core import async_session_factory
 from database.models import BlacklistedItem, Subscription
 from config import config
-from settings import DATABASE_SETTINGS, SUBSCRIPTION_SETTINGS
+from settings import DATABASE_SETTINGS, RU_CHECK_SETTINGS, SUBSCRIPTION_SETTINGS
 
 _SERVER_ADDR_RE = re.compile(r'@([^@:/?#\s]+):\d+', re.ASCII)
 
@@ -355,6 +355,17 @@ class SubRepo:
                 quic_priority = text(
                     "CASE WHEN vless_key LIKE 'hy2://%' OR vless_key LIKE 'hysteria2://%' OR vless_key LIKE 'tuic://%' THEN 0 ELSE 1 END"
                 )
+
+                if not RU_CHECK_SETTINGS.get("enabled", False):
+                    plain_stmt = stmt.order_by(
+                        quic_priority,
+                        Subscription.speed_mbps.desc(),
+                        Subscription.latency_ms.asc().nullslast(),
+                    )
+                    if limit > 0:
+                        plain_stmt = plain_stmt.limit(limit)
+                    return (await session.execute(plain_stmt)).scalars().all()
+
                 ru_priority = text(
                     "CASE WHEN ru_status = 'vpn_alive' THEN 0 "
                     "WHEN ru_status IN ('alive', 'tcp_alive') THEN 1 "

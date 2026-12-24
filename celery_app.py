@@ -7,7 +7,7 @@ from celery.exceptions import SecurityWarning
 from kombu import Exchange, Queue
 
 from config import config
-from settings import BEAT_SCHEDULE, WORKER_SETTINGS
+from settings import BEAT_SCHEDULE, RU_CHECK_SETTINGS, WORKER_SETTINGS
 from utils.async_celery import AsyncTask, close_worker_event_loop
 
 warnings.simplefilter("ignore", SecurityWarning)
@@ -49,10 +49,6 @@ app.conf.beat_schedule = {
         "task": "tasks.check_stability_task",
         "schedule": float(BEAT_SCHEDULE.get("stability_interval", 3600.0)),
     },
-    "check-ru-reachability-periodic": {
-        "task": "tasks.check_ru_reachability_task",
-        "schedule": float(BEAT_SCHEDULE.get("ru_check_interval", 600.0)),
-    },
     "update-geoip-biweekly": {
         "task": "tasks.update_geoip_task",
         "schedule": float(BEAT_SCHEDULE.get("geoip_update_interval", 1209600.0)),
@@ -74,6 +70,12 @@ app.conf.beat_schedule = {
         "schedule": float(BEAT_SCHEDULE.get("user_probe_interval", 21600.0)),
     },
 }
+
+if RU_CHECK_SETTINGS.get("enabled", False):
+    app.conf.beat_schedule["check-ru-reachability-periodic"] = {
+        "task": "tasks.check_ru_reachability_task",
+        "schedule": float(BEAT_SCHEDULE.get("ru_check_interval", 600.0)),
+    }
 
 app.conf.update(
     timezone=str(WORKER_SETTINGS.get("timezone", "Europe/Moscow")),
