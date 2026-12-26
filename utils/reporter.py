@@ -1,5 +1,6 @@
 import html
 import logging
+import re
 from typing import Optional
 
 from aiogram import Bot
@@ -11,10 +12,51 @@ from database.repo import SystemRepo
 
 logger = logging.getLogger("Reporter")
 
+_HTML_TAG_RE = re.compile(r"<(/?)([a-zA-Z]+)(?:\s[^>]*)?>")
+_CLOSABLE_TAGS = frozenset({"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "blockquote"})
+
+
+def _close_open_html_tags(fragment: str) -> str:
+    # Drop any trailing incomplete tag like "<cod" or "<a href="
+    last_lt = fragment.rfind("<")
+    last_gt = fragment.rfind(">")
+    if last_lt > last_gt:
+        fragment = fragment[:last_lt]
+
+    stack: list[str] = []
+    for is_close, tag_name in _HTML_TAG_RE.findall(fragment):
+        tag = tag_name.lower()
+        if tag not in _CLOSABLE_TAGS:
+            continue
+        if not is_close:
+            stack.append(tag)
+        else:
+            for idx in range(len(stack) - 1, -1, -1):
+                if stack[idx] == tag:
+                    del stack[idx]
+                    break
+
+    if not stack:
+        return fragment
+    return fragment + "".join(f"</{tag}>" for tag in reversed(stack))
+
+
 def trim_str(text: str, max_len: int, suffix: str = "...") -> str:
     if len(text) <= max_len:
         return text
-    return text[: max_len - len(suffix)] + suffix
+    budget = max(0, max_len - len(suffix) - 64)
+    if budget == 0:
+        return text[: max(0, max_len - len(suffix))] + suffix
+
+    # Prefer cutting cleanly at a newline boundary to keep HTML tags intact
+    cut = text.rfind("\n", 0, budget)
+    if cut > budget // 2:
+        clipped = text[:cut]
+    else:
+        clipped = text[:budget]
+
+    clipped = _close_open_html_tags(clipped)
+    return clipped + suffix
 
 
 
@@ -139,6 +181,22 @@ class Reporter:
                                 topic_name,
                                 retry_error,
                             )
+                elif "parse entities" in err_text:
+                    try:
+                        plain_payload = re.sub(r"<[^>]+>", "", payload)
+                        await bot.send_message(
+                            chat_id=config.REPORT_CHAT_ID,
+                            message_thread_id=thread_id,
+                            text=plain_payload[:4000],
+                            disable_web_page_preview=True,
+                        )
+                        return
+                    except Exception as retry_error:
+                        logger.error(
+                            "Plain-text retry to topic '%s' failed: %s",
+                            topic_name,
+                            retry_error,
+                        )
                 else:
                     logger.error(
                         "Send to topic '%s' failed: %s",
@@ -155,6 +213,20 @@ class Reporter:
                 parse_mode="HTML",
                 disable_web_page_preview=True,
             )
+        except TelegramBadRequest as error:
+            if "parse entities" in str(error).lower():
+                try:
+                    plain_payload = re.sub(r"<[^>]+>", "", payload)
+                    await bot.send_message(
+                        chat_id=config.REPORT_CHAT_ID,
+                        text=f"[{fallback_prefix}]\n{plain_payload[:3900]}",
+                        disable_web_page_preview=True,
+                    )
+                    return
+                except Exception as plain_error:
+                    logger.error("Fallback plain send failed for '%s': %s", fallback_prefix, plain_error)
+            else:
+                logger.error("Fallback send failed for '%s': %s", fallback_prefix, error)
         except Exception as error:
             logger.error("Fallback send failed for '%s': %s", fallback_prefix, error)
 

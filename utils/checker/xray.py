@@ -151,10 +151,11 @@ class XrayExecutor:
                 stream["tlsSettings"] = tls_settings
 
         if parsed["type"] == "ws":
-            stream["wsSettings"] = {
-                "path": parsed.get("path", "/"),
-                "headers": {"Host": parsed.get("host") or parsed.get("sni", "")},
-            }
+            ws_settings: dict = {"path": parsed.get("path", "/") or "/"}
+            ws_host = (parsed.get("host") or parsed.get("sni") or "").strip()
+            if ws_host:
+                ws_settings["host"] = ws_host
+            stream["wsSettings"] = ws_settings
         elif parsed["type"] == "grpc":
             stream["grpcSettings"] = {
                 "serviceName": parsed.get("serviceName", ""),
@@ -238,6 +239,8 @@ class XrayExecutor:
             security = str(security_raw or "none").strip().lower()
         if security not in ("none", "tls", "reality", ""):
             return None, 0, f"CONFIG_ERR: Invalid security: {security[:40]}"
+        if scheme != "trojan" and security in ("none", "") and encryption in ("none", ""):
+            return None, 0, "CONFIG_ERR: VLESS without TLS/Reality is prohibited in Xray 26"
         parsed = {**parsed, "security": security}
 
         if security == "reality":
@@ -285,9 +288,10 @@ class XrayExecutor:
                         and "Xray, Penetrates Everything" not in line
                         and "A unified platform" not in line
                         and "[Info]" not in line
+                        and "[Warning]" not in line
                     ]
                     err_text = " | ".join(error_lines).strip() or "No output"
-                    logger.warning(f"Xray crashed early: {err_text[:300]}")
+                    logger.debug(f"Xray crashed early: {err_text[:300]}")
                     cls._cleanup_file(config_path)
                     return None, 0, f"CONFIG_ERR: Xray Crashed on Start: {err_text[:80]}"
 

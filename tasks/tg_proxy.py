@@ -94,9 +94,9 @@ async def update_tg_proxy_task() -> Dict[str, Any]:
         proxies = result.get("proxies", [])
         if proxies:
             lines.append("\n<b>Рабочие прокси:</b>")
-            for idx, link in enumerate(proxies[:40], start=1):
+            for idx, link in enumerate(proxies[:20], start=1):
                 lines.append(f"{idx}. <code>{html.escape(link)}</code>")
-            hidden = len(proxies) - min(len(proxies), 40)
+            hidden = len(proxies) - min(len(proxies), 20)
             if hidden > 0:
                 lines.append(f"... и еще {hidden} прокси")
         else:

@@ -43,31 +43,38 @@ app.conf.task_routes = {
 app.conf.beat_schedule = {
     "run-collector-periodic": {
         "task": "tasks.run_collector_task",
-        "schedule": float(BEAT_SCHEDULE.get("collector_interval", 1800.0)),
+        "schedule": float(BEAT_SCHEDULE.get("collector_interval", 3600.0)),
+        "options": {"expires": 1800},
     },
     "check-stability-periodic": {
         "task": "tasks.check_stability_task",
         "schedule": float(BEAT_SCHEDULE.get("stability_interval", 3600.0)),
+        "options": {"expires": 1800},
     },
     "update-geoip-biweekly": {
         "task": "tasks.update_geoip_task",
         "schedule": float(BEAT_SCHEDULE.get("geoip_update_interval", 1209600.0)),
+        "options": {"expires": 86400},
     },
     "resolve-unk-regions-daily": {
         "task": "tasks.resolve_unk_regions_task",
         "schedule": float(BEAT_SCHEDULE.get("resolve_unk_interval", 86400.0)),
+        "options": {"expires": 43200},
     },
     "backup-db-daily": {
         "task": "tasks.run_backup_snapshot_task",
         "schedule": float(BEAT_SCHEDULE.get("backup_interval", 86400.0)),
+        "options": {"expires": 43200},
     },
     "update-tg-proxy-hourly": {
         "task": "tasks.update_tg_proxy_task",
         "schedule": float(BEAT_SCHEDULE.get("tg_proxy_interval", 3600.0)),
+        "options": {"expires": 1800},
     },
     "probe-blocked-users-periodic": {
         "task": "tasks.probe_blocked_users_task",
         "schedule": float(BEAT_SCHEDULE.get("user_probe_interval", 21600.0)),
+        "options": {"expires": 10800},
     },
 }
 
@@ -75,6 +82,7 @@ if RU_CHECK_SETTINGS.get("enabled", False):
     app.conf.beat_schedule["check-ru-reachability-periodic"] = {
         "task": "tasks.check_ru_reachability_task",
         "schedule": float(BEAT_SCHEDULE.get("ru_check_interval", 600.0)),
+        "options": {"expires": 300},
     }
 
 app.conf.update(

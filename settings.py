@@ -304,7 +304,7 @@ WORKER_SETTINGS = {
 }
 
 BEAT_SCHEDULE = {
-    "collector_interval": 1800,
+    "collector_interval": 3600,
     "stability_interval": 3600,
     "ru_check_interval": 480,
     "geoip_update_interval": 1209600,

@@ -584,6 +584,53 @@ class CheckHostRuCheckerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("type=xhttp", decoded_lines[0])
         self.assertIn("host=ws.example.com", decoded_lines[0])
 
+    def test_reporter_trim_preserves_balanced_html_tags(self):
+        from utils.reporter import Reporter
+
+        lines = ["🧩 <b>TG Proxy Update</b>"] + [
+            f"{i}. <code>tg://proxy?server=1.2.3.{i}&amp;port=443&amp;secret={'a' * 64}</code>"
+            for i in range(1, 60)
+        ]
+        trimmed = Reporter._trim("\n".join(lines), max_len=1200)
+        self.assertLessEqual(len(trimmed), 1200)
+        self.assertEqual(trimmed.count("<code>"), trimmed.count("</code>"))
+        self.assertEqual(trimmed.count("<b>"), trimmed.count("</b>"))
+
+    async def test_xray_rejects_vless_without_tls_before_spawning_and_uses_v26_ws_host(self):
+        from utils.checker.xray import XrayExecutor
+
+        proc, port, err = await XrayExecutor.start_xray(
+            "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:80?security=none&type=tcp#NoTLS"
+        )
+        self.assertIsNone(proc)
+        self.assertEqual(port, 0)
+        self.assertIn("CONFIG_ERR", err)
+
+        ws_cfg = XrayExecutor._generate_config(
+            {
+                "_protocol": "vless",
+                "server": "1.2.3.4",
+                "port": 443,
+                "uuid": "11111111-1111-1111-1111-111111111111",
+                "security": "tls",
+                "type": "ws",
+                "path": "/ws",
+                "host": "ws.example.com",
+                "sni": "ws.example.com",
+            },
+            23458,
+        )
+        ws_settings = ws_cfg["outbounds"][0]["streamSettings"]["wsSettings"]
+        self.assertEqual(ws_settings["host"], "ws.example.com")
+        self.assertNotIn("headers", ws_settings)
+
+    def test_beat_schedule_entries_have_expires_to_prevent_backlog(self):
+        from celery_app import app
+
+        for name, entry in app.conf.beat_schedule.items():
+            opts = entry.get("options") or {}
+            self.assertGreater(int(opts.get("expires", 0)), 0, f"Missing expires on {name}")
+
 
 if __name__ == "__main__":
     unittest.main()
