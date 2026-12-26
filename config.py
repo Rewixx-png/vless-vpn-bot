@@ -28,7 +28,7 @@ class Settings(BaseSettings):
 
     MIN_SPEED_MBPS: float = 25.0
     MEMORY_LIMIT_MB: int = 300
-    MAX_WORKERS: int = 24
+    MAX_WORKERS: int = 28
     MIN_WORKERS: int = 4
 
     MEMORY_CHECK_INTERVAL: int = 60

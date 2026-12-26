@@ -399,17 +399,24 @@ async def run_admin_recheck_task(
             try:
                 recheck_max_workers = min(
                     config.MAX_WORKERS,
-                    int(RECHECK_SETTINGS.get("max_workers", 16)),
+                    int(RECHECK_SETTINGS.get("max_workers", 28)),
                 )
                 recheck_min_workers = min(
                     int(RECHECK_SETTINGS.get("min_workers", config.MIN_WORKERS)),
                     recheck_max_workers,
                 )
+                recheck_initial_workers = max(
+                    recheck_min_workers,
+                    min(
+                        int(RECHECK_SETTINGS.get("initial_workers", 16)),
+                        recheck_max_workers,
+                    ),
+                )
                 processor = CpuAdaptiveProcessor(
-                    initial_workers=recheck_min_workers,
+                    initial_workers=recheck_initial_workers,
                     min_workers=recheck_min_workers,
                     max_workers=recheck_max_workers,
-                    target_cpu=float(RECHECK_SETTINGS.get("target_cpu", 65.0)),
+                    target_cpu=float(RECHECK_SETTINGS.get("target_cpu", 78.0)),
                     target_ram=float(RECHECK_SETTINGS.get("target_ram", 75.0)),
                 )
 

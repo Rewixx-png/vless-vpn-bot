@@ -404,7 +404,7 @@ async def quick_speed_probe(
     local_port: int,
     session: aiohttp.ClientSession | None = None,
 ) -> float:
-    return await _run_speed_probe(local_port, (_QUICK_SPEED_URL,), total_timeout=10.0, session=session)
+    return await _run_speed_probe(local_port, (_QUICK_SPEED_URL,), total_timeout=6.0, session=session)
 
 
 async def _classify_vless_failure_with_proxy_recheck(
@@ -821,6 +821,7 @@ async def check_handler(request):
 
                 deep_latency = latency
                 deep_speed = 0.0
+                geo_info = None
                 if not skip_speed:
                     if use_ru_proxy_chain:
                         deep_speed = await _ru_speed_probe(local_port, session=proxy_session)
@@ -835,7 +836,10 @@ async def check_handler(request):
                             response_data["error"] = "Factor 4: RU Speed Test Failed"
                             return web.json_response(response_data)
                     else:
-                        deep_speed = await quick_speed_probe(local_port, session=proxy_session)
+                        deep_speed, geo_info = await asyncio.gather(
+                            quick_speed_probe(local_port, session=proxy_session),
+                            probe_geoip(local_port, session=proxy_session),
+                        )
 
                 if deep_speed <= 0.0:
                     deep_speed = _DEFAULT_FALLBACK_SPEED if skip_speed else 1.0
@@ -848,7 +852,8 @@ async def check_handler(request):
                 response_data["rkn_mode"] = "ru_proxy" if use_ru_proxy_chain else "ru_direct"
                 response_data["error"] = "OK"
 
-                geo_info = await probe_geoip(local_port, session=proxy_session)
+                if geo_info is None:
+                    geo_info = await probe_geoip(local_port, session=proxy_session)
                 response_data["region"] = geo_info["region"]
                 ip = geo_info.get("ip")
 

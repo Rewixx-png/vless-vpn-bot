@@ -107,8 +107,8 @@ COLLECTOR_SETTINGS = {
 }
 
 CHECKER_SETTINGS = {
-    "max_concurrent": 16,
-    "singbox_max_parallel": 8,
+    "max_concurrent": 28,
+    "singbox_max_parallel": 10,
     "xray_bin": "/usr/local/bin/xray",
     "singbox_bin": "/usr/local/bin/sing-box",
     "xray_bind_timeout": 3.0,
@@ -123,12 +123,12 @@ CHECKER_SETTINGS = {
     "workers": 1,
     "connectivity_url": "http://cp.cloudflare.com/generate_204",
     "deep_speed_url": "https://speed.cloudflare.com/__down?bytes=25000000",
-    "quick_speed_url": "https://speed.cloudflare.com/__down?bytes=5000000",
+    "quick_speed_url": "https://speed.cloudflare.com/__down?bytes=3000000",
     "ru_speed_urls": (
         "https://speed.cloudflare.com/__down?bytes=3000000",
         "https://speed.cloudflare.com/__down?bytes=5000000",
     ),
-    "speed_probe_max_sec": 4.0,
+    "speed_probe_max_sec": 2.5,
     "geo_probes": (
         "https://api.country.is/",
         "https://api.myip.com/",
@@ -149,10 +149,10 @@ CHECKER_SETTINGS = {
     "ads_cache_ttl": 3600,
     "zombie_cleanup_interval": 120,
     "zombie_max_age": 300,
-    "api_timeout": 45.0,
-    "api_connect_timeout": 10.0,
-    "api_connector_limit": 32,
-    "tcp_jitter_samples": 4,
+    "api_timeout": 25.0,
+    "api_connect_timeout": 8.0,
+    "api_connector_limit": 64,
+    "tcp_jitter_samples": 3,
     "tcp_jitter_pause_sec": 0.06,
     "tcp_proxy_cache_ttl_sec": 25.0,
     "default_fallback_speed_mbps": 30.0,
@@ -219,14 +219,15 @@ STABILITY_SETTINGS = {
 }
 
 RECHECK_SETTINGS = {
-    "min_workers": 4,
-    "max_workers": 16,
-    "target_cpu": 65.0,
+    "initial_workers": 16,
+    "min_workers": 8,
+    "max_workers": 28,
+    "target_cpu": 78.0,
     "target_ram": 75.0,
-    "single_check_timeout": 55.0,
+    "single_check_timeout": 25.0,
     "min_speed_mbps": 10.0,
     "flush_interval_sec": 3.0,
-    "ui_update_interval_sec": 10.0,
+    "ui_update_interval_sec": 5.0,
     "manual_add_workers": 12,
     "manual_add_rate_limit": 30,
     "manual_add_max_jitter_ms": 80,
